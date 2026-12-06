@@ -1,0 +1,18 @@
+# voice — Independent Rust/WASM proximity-voice plugin (compat v20) for BeichenMC.
+# Config: plugins/voicechat/voicechat-server.properties
+commands = ["voicechat"]
+
+[egress]
+allow-udp-bind = [
+    "0.0.0.0:24454",
+    "0.0.0.0:25567",
+    "0.0.0.0:25581",
+    "0.0.0.0:25582",
+    "127.0.0.1:*",
+]
+
+[permissions]
+"voicechat.speak" = "true"
+"voicechat.listen" = "true"
+"voicechat.groups" = "true"
+"voicechat.admin" = "op"

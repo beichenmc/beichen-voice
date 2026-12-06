@@ -1,0 +1,12 @@
+[package]
+name = "voice-core"
+description = "Independent pure-Rust voice protocol core for BeichenMC with Simple Voice Chat (compat v20, AES-128-GCM)-compatible codecs and routing engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes-gcm = "0.10"
+rand.workspace = true
+uuid.workspace = true
