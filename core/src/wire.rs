@@ -1,4 +1,4 @@
-//! Clean-room wire codecs for Simple Voice Chat-compatible protocol (`COMPATIBILITY_VERSION = 20`).
+//! Independent wire codecs for Simple Voice Chat-compatible protocol (`COMPATIBILITY_VERSION = 20`).
 //!
 //! Covers:
 //! - Minecraft `FriendlyByteBuf` primitives (big-endian integers/floats, VarInt-prefixed
