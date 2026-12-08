@@ -2,7 +2,7 @@
 
 Independent Rust/WASM proximity-voice plugin for BeichenMC with Simple Voice Chat (compat v20, AES-128-GCM)-compatible commands/config/protocol over `beichenmc:udp`.
 
-Target runtime: **BeichenMC `v0.2.0-mc26.3`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
 
 ## Build
 
