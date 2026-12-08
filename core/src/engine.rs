@@ -449,7 +449,7 @@ impl VoiceEngine {
         let Some(secret) = self.sessions.get(&player_uuid).and_then(|s| s.secret) else {
             return out;
         };
-        let Ok(plaintext) = decrypt_aes_gcm(&secret, &encrypted) else {
+        let Ok(plaintext) = decrypt_aes_gcm(&secret, encrypted) else {
             return out;
         };
         let Ok(pkt) = UdpPacket::decode_inner(&plaintext) else {

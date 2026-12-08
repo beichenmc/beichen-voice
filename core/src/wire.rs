@@ -14,7 +14,7 @@ use rand::RngCore;
 
 pub const COMPATIBILITY_VERSION: i32 = 20;
 pub const MAGIC_BYTE: u8 = 0xFF;
-pub const MAX_OPUS_PAYLOAD_SIZE: usize = 1024;
+pub const MAX_OPUS_PAYLOAD_SIZE: usize = 1400;
 pub const MAX_ENCRYPTED_PAYLOAD_SIZE: usize = 2048;
 pub const MAX_GROUP_NAME_LEN: usize = 24;
 pub const MAX_PASSWORD_LEN: usize = 512;
@@ -146,23 +146,27 @@ impl<'a> BufReader<'a> {
         loop {
             let b = self.read_u8()?;
             let value = i32::from(b & 0x7F);
-            result |= value << (7 * num_read);
+            result |= value.wrapping_shl(7 * num_read);
             num_read += 1;
-            if num_read > 5 {
-                return Err("varint too big");
-            }
             if (b & 0x80) == 0 {
                 return Ok(result);
+            }
+            if num_read >= 5 {
+                return Err("varint too big");
             }
         }
     }
 
-    pub fn read_byte_array(&mut self, max_len: usize) -> Result<Vec<u8>, &'static str> {
+    pub fn read_byte_slice(&mut self, max_len: usize) -> Result<&'a [u8], &'static str> {
         let len = self.read_varint()?;
         if len < 0 || (len as usize) > max_len {
             return Err("byte array length out of bounds");
         }
-        Ok(self.read_exact(len as usize)?.to_vec())
+        self.read_exact(len as usize)
+    }
+
+    pub fn read_byte_array(&mut self, max_len: usize) -> Result<Vec<u8>, &'static str> {
+        Ok(self.read_byte_slice(max_len)?.to_vec())
     }
 
     pub fn read_utf(&mut self, max_chars: usize) -> Result<String, &'static str> {
@@ -884,13 +888,13 @@ impl UdpPacket {
 }
 
 /// Parse an outer C2S UDP datagram header: `[MAGIC_BYTE][UUID][VarInt len][encrypted_payload]`.
-pub fn parse_c2s_udp_outer(raw: &[u8]) -> Result<(Uuid, Vec<u8>), &'static str> {
+pub fn parse_c2s_udp_outer(raw: &[u8]) -> Result<(Uuid, &[u8]), &'static str> {
     let mut r = BufReader::new(raw);
     if r.read_u8()? != MAGIC_BYTE {
         return Err("invalid magic byte");
     }
     let player_uuid = r.read_uuid()?;
-    let encrypted = r.read_byte_array(MAX_ENCRYPTED_PAYLOAD_SIZE)?;
+    let encrypted = r.read_byte_slice(MAX_ENCRYPTED_PAYLOAD_SIZE)?;
     Ok((player_uuid, encrypted))
 }
 
@@ -930,7 +934,7 @@ pub fn decode_s2c_udp(secret: &[u8; SECRET_LEN], raw: &[u8]) -> Result<UdpPacket
     if r.read_u8()? != MAGIC_BYTE {
         return Err("invalid magic byte");
     }
-    let encrypted = r.read_byte_array(MAX_ENCRYPTED_PAYLOAD_SIZE)?;
-    let inner = decrypt_aes_gcm(secret, &encrypted)?;
+    let encrypted = r.read_byte_slice(MAX_ENCRYPTED_PAYLOAD_SIZE)?;
+    let inner = decrypt_aes_gcm(secret, encrypted)?;
     UdpPacket::decode_inner(&inner)
 }

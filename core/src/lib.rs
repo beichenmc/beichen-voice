@@ -423,4 +423,43 @@ mod tests {
         assert_eq!(acts.len(), 1);
         assert!(matches!(acts[0], EngineAction::KickPlayer { player: p, .. } if p == player));
     }
+
+    #[test]
+    fn wire_rejects_oversized_varint_and_malformed_packets() {
+        use crate::wire::{BufReader, MAX_OPUS_PAYLOAD_SIZE, parse_c2s_udp_outer};
+
+        // 6-byte VarInt must return Err cleanly without shift-overflow panic.
+        let bad_varint = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x00];
+        let mut r = BufReader::new(&bad_varint);
+        assert!(r.read_varint().is_err());
+
+        // Valid 5-byte VarInt (-1) decodes properly.
+        let neg_one = [0xFFu8, 0xFF, 0xFF, 0xFF, 0x0F];
+        let mut r2 = BufReader::new(&neg_one);
+        assert_eq!(r2.read_varint().unwrap(), -1);
+
+        // Negative byte array length is rejected.
+        let mut r3 = BufReader::new(&neg_one);
+        assert!(r3.read_byte_slice(1024).is_err());
+
+        // Invalid magic byte in outer UDP datagram.
+        assert!(parse_c2s_udp_outer(&[0x00; 24]).is_err());
+
+        // Opus frame up to MAX_OPUS_PAYLOAD_SIZE (1400) round-trips cleanly.
+        let big_mic = UdpPacket::Mic {
+            data: vec![0xAB; MAX_OPUS_PAYLOAD_SIZE],
+            sequence_number: 7,
+            whispering: false,
+        };
+        let encoded = big_mic.encode_inner();
+        assert_eq!(UdpPacket::decode_inner(&encoded).unwrap(), big_mic);
+
+        // Opus frame above MAX_OPUS_PAYLOAD_SIZE is rejected.
+        let too_big = UdpPacket::Mic {
+            data: vec![0xAB; MAX_OPUS_PAYLOAD_SIZE + 1],
+            sequence_number: 8,
+            whispering: false,
+        };
+        assert!(UdpPacket::decode_inner(&too_big.encode_inner()).is_err());
+    }
 }
