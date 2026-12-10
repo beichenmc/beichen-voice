@@ -462,4 +462,46 @@ mod tests {
         };
         assert!(UdpPacket::decode_inner(&too_big.encode_inner()).is_err());
     }
+
+    #[test]
+    fn lazy_tick_timer_tracks_active_sessions_and_force_voice_chat() {
+        let mut rng = test_rng();
+        let mut engine = VoiceEngine::new(VoiceConfig::default(), 24454);
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+
+        assert!(!engine.needs_tick_timer());
+        assert!(engine.active_voice_uuids().is_empty());
+
+        // Non-voice player join does not activate the 1-tick timer when force_voice_chat is off.
+        engine.on_player_join(p1, "Vanilla".into(), PlayerPerms::default(), 1_000);
+        assert!(!engine.needs_tick_timer());
+        assert!(engine.active_voice_uuids().is_empty());
+
+        // First voice handshake activates the timer and marks p1 as an active voice session.
+        let req = C2sTcpPacket::RequestSecret {
+            compatibility_version: COMPATIBILITY_VERSION,
+        };
+        let (ch, data) = req.encode();
+        engine.on_plugin_message(p1, ch, &data, 2_000, &mut rng);
+        assert!(engine.needs_tick_timer());
+        assert_eq!(engine.active_voice_uuids(), vec![p1]);
+        assert!(engine.connected_voice_uuids().is_empty());
+
+        // Quitting last voice client deactivates the timer again.
+        engine.on_player_quit(p1);
+        assert!(!engine.needs_tick_timer());
+        assert!(engine.active_voice_uuids().is_empty());
+
+        // With force_voice_chat enabled, non-admin join activates the timer for timeout enforcement.
+        let mut forced_cfg = VoiceConfig::default();
+        forced_cfg.force_voice_chat = true;
+        forced_cfg.login_timeout_ms = 5_000;
+        let mut forced = VoiceEngine::new(forced_cfg, 24454);
+        forced.on_player_join(p2, "NoMod".into(), PlayerPerms::default(), 1_000);
+        assert!(forced.needs_tick_timer());
+        let acts = forced.on_housekeeping(7_000, &mut rng);
+        assert_eq!(acts.len(), 1);
+        assert!(!forced.needs_tick_timer());
+    }
 }

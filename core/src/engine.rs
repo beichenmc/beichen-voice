@@ -153,6 +153,48 @@ impl VoiceEngine {
         self.sessions.values().filter(|s| s.connected).count()
     }
 
+    /// UUIDs of players with an active or pending voice session (mod detected, secret issued,
+    /// authenticated, or connected).
+    pub fn active_voice_uuids(&self) -> Vec<Uuid> {
+        self.sessions
+            .values()
+            .filter(|s| s.mod_detected || s.secret.is_some() || s.authenticated || s.connected)
+            .map(|s| s.uuid)
+            .collect()
+    }
+
+    /// UUIDs of players currently UDP-connected to voice chat.
+    pub fn connected_voice_uuids(&self) -> Vec<Uuid> {
+        self.sessions
+            .values()
+            .filter(|s| s.connected)
+            .map(|s| s.uuid)
+            .collect()
+    }
+
+    /// Whether `uuid` already has an active or pending voice session.
+    pub fn has_voice_session(&self, uuid: Uuid) -> bool {
+        self.sessions
+            .get(&uuid)
+            .is_some_and(|s| s.mod_detected || s.secret.is_some() || s.authenticated || s.connected)
+    }
+
+    /// Whether the 1-tick UDP/housekeeping timer needs to be running.
+    ///
+    /// True when at least one player has an active or pending voice session, or when
+    /// `force_voice_chat` is enabled and an online non-admin player is awaiting login timeout.
+    pub fn needs_tick_timer(&self) -> bool {
+        self.sessions.values().any(|s| {
+            s.mod_detected
+                || s.secret.is_some()
+                || s.authenticated
+                || s.connected
+                || (self.config.force_voice_chat
+                    && !s.perms.admin
+                    && !s.kicked_for_timeout)
+        })
+    }
+
     /// Number of tracked online sessions.
     pub fn session_count(&self) -> usize {
         self.sessions.len()

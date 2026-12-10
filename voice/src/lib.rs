@@ -12,13 +12,14 @@
 //! - Per-player permissions are cached on join and refreshed every 5 seconds.
 //! - All outbound datagrams are flushed in a single `udp.send-batch` call per tick.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use beichen_plugin_bindings::Guest;
 use beichen_plugin_bindings::bindings;
 use beichen_plugin_bindings::bindings::beichenmc::plugin::commands::{CommandSender, SenderKind};
 use beichen_plugin_bindings::bindings::beichenmc::plugin::events::{self, Event, EventKind};
-use beichen_plugin_bindings::bindings::beichenmc::plugin::types::{ChatTarget, Priority};
+use beichen_plugin_bindings::bindings::beichenmc::plugin::types::{ChatTarget, GameMode, Priority};
 use beichen_plugin_bindings::bindings::beichenmc::plugin::{
     clock, egress, log, player, scheduler, server, storage,
 };
@@ -38,6 +39,9 @@ struct Runtime {
     udp_handle: Option<u64>,
     tick_task_id: Option<u32>,
     ticks: u64,
+    /// Online players currently in spectator mode (maintained via join/quit/GameModeChange)
+    /// so per-participant `player::position` lookups avoid `server::online_players()` copies.
+    spectators: HashSet<Uuid>,
 }
 
 static RUNTIME: LazyLock<Mutex<Option<Runtime>>> = LazyLock::new(|| Mutex::new(None));
@@ -51,7 +55,7 @@ fn fetch_perms(uuid_str: &str) -> PlayerPerms {
     }
 }
 
-fn snapshot_positions() -> Vec<PlayerPos> {
+fn snapshot_positions_all() -> Vec<PlayerPos> {
     server::online_players()
         .into_iter()
         .filter_map(|p| {
@@ -66,6 +70,63 @@ fn snapshot_positions() -> Vec<PlayerPos> {
             })
         })
         .collect()
+}
+
+fn snapshot_positions_for(participants: &[(Uuid, bool)]) -> Vec<PlayerPos> {
+    let mut out = Vec::with_capacity(participants.len());
+    for &(uuid, is_spectator) in participants {
+        if let Some(loc) = player::position(&uuid.to_string()) {
+            out.push(PlayerPos {
+                uuid,
+                world: loc.world,
+                x: loc.pos.x,
+                y: loc.pos.y,
+                z: loc.pos.z,
+                is_spectator,
+            });
+        }
+    }
+    out
+}
+
+/// Start or stop the 1-tick timer lazily based on whether any voice session or login timeout is active.
+fn sync_tick_timer() {
+    let transition = {
+        let mut guard = RUNTIME.lock();
+        let Some(rt) = guard.as_mut() else {
+            return;
+        };
+        let want = rt.engine.needs_tick_timer();
+        if want && rt.tick_task_id.is_none() {
+            // Reserve start outside lock below; schedule immediately.
+            Some(true)
+        } else if !want && rt.tick_task_id.is_some() {
+            let id = rt.tick_task_id.take();
+            rt.ticks = 0;
+            if let Some(tid) = id {
+                drop(guard);
+                scheduler::cancel_task(tid);
+            }
+            return;
+        } else {
+            None
+        }
+    };
+    if transition == Some(true) {
+        let tid = scheduler::run_task_timer(1, 1);
+        let mut guard = RUNTIME.lock();
+        if let Some(rt) = guard.as_mut() {
+            if rt.engine.needs_tick_timer() && rt.tick_task_id.is_none() {
+                rt.tick_task_id = Some(tid);
+            } else {
+                drop(guard);
+                scheduler::cancel_task(tid);
+            }
+        } else {
+            drop(guard);
+            scheduler::cancel_task(tid);
+        }
+    }
 }
 
 fn flush_actions(udp_handle: Option<u64>, actions: Vec<EngineAction>) {
@@ -142,6 +203,7 @@ impl Guest for VoiceChatPlugin {
 
         events::register(EventKind::PlayerJoin, Priority::Monitor, false);
         events::register(EventKind::PlayerQuit, Priority::Monitor, false);
+        events::register(EventKind::GameModeChange, Priority::Monitor, false);
         events::register(EventKind::PluginMessage, Priority::Normal, false);
 
         for ch in INCOMING_CHANNELS {
@@ -153,25 +215,37 @@ impl Guest for VoiceChatPlugin {
             }
         }
 
+        let force_vc = config.force_voice_chat;
         let mut engine = VoiceEngine::new(config, bound_port);
+        let mut spectators = HashSet::new();
 
         // Seed any already-online players (e.g. hot reload).
         let now_ms = clock::now_millis();
         let mut init_actions = Vec::new();
         for p in server::online_players() {
             if let Ok(uuid) = Uuid::parse_str(&p.uuid) {
-                let perms = fetch_perms(&p.uuid);
+                if p.game_mode.eq_ignore_ascii_case("spectator") {
+                    spectators.insert(uuid);
+                }
+                let perms = if force_vc {
+                    fetch_perms(&p.uuid)
+                } else {
+                    PlayerPerms::default()
+                };
                 init_actions.extend(engine.on_player_join(uuid, p.name, perms, now_ms));
             }
         }
         flush_actions(udp_handle, init_actions);
 
-        let tick_task_id = Some(scheduler::run_task_timer(1, 1));
+        let tick_task_id = engine
+            .needs_tick_timer()
+            .then(|| scheduler::run_task_timer(1, 1));
         *RUNTIME.lock() = Some(Runtime {
             engine,
             udp_handle,
             tick_task_id,
             ticks: 0,
+            spectators,
         });
     }
 
@@ -196,16 +270,33 @@ impl Guest for VoiceChatPlugin {
         match &event {
             Event::PlayerJoin(e) => {
                 if let Ok(uuid) = Uuid::parse_str(&e.player) {
-                    let name = server::get_player_info(&e.player)
-                        .map_or_else(|| e.player.clone(), |info| info.name);
-                    let perms = fetch_perms(&e.player);
+                    let info = server::get_player_info(&e.player);
+                    let (name, is_spectator) = match info {
+                        Some(i) => (i.name, i.game_mode.eq_ignore_ascii_case("spectator")),
+                        None => (e.player.clone(), false),
+                    };
+                    let force_vc = RUNTIME
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|rt| rt.engine.config.force_voice_chat);
+                    let perms = if force_vc {
+                        fetch_perms(&e.player)
+                    } else {
+                        PlayerPerms::default()
+                    };
                     let (handle, actions) = {
                         let mut guard = RUNTIME.lock();
                         let Some(rt) = guard.as_mut() else {
                             return event;
                         };
+                        if is_spectator {
+                            rt.spectators.insert(uuid);
+                        } else {
+                            rt.spectators.remove(&uuid);
+                        }
                         (rt.udp_handle, rt.engine.on_player_join(uuid, name, perms, now_ms))
                     };
+                    sync_tick_timer();
                     flush_actions(handle, actions);
                 }
             }
@@ -216,26 +307,49 @@ impl Guest for VoiceChatPlugin {
                         let Some(rt) = guard.as_mut() else {
                             return event;
                         };
+                        rt.spectators.remove(&uuid);
                         (rt.udp_handle, rt.engine.on_player_quit(uuid))
                     };
+                    sync_tick_timer();
                     flush_actions(handle, actions);
+                }
+            }
+            Event::GameModeChange(e) => {
+                if let Ok(uuid) = Uuid::parse_str(&e.player) {
+                    let mut guard = RUNTIME.lock();
+                    if let Some(rt) = guard.as_mut() {
+                        if e.mode == GameMode::Spectator {
+                            rt.spectators.insert(uuid);
+                        } else {
+                            rt.spectators.remove(&uuid);
+                        }
+                    }
                 }
             }
             Event::PluginMessage(e) => {
                 if e.channel.starts_with("voicechat:")
                     && let Ok(uuid) = Uuid::parse_str(&e.player)
                 {
+                    let need_perms = RUNTIME
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|rt| !rt.engine.has_voice_session(uuid));
+                    let initial_perms = need_perms.then(|| fetch_perms(&e.player));
                     let (handle, actions) = {
                         let mut guard = RUNTIME.lock();
                         let Some(rt) = guard.as_mut() else {
                             return event;
                         };
+                        if let Some(perms) = initial_perms {
+                            rt.engine.update_perms(uuid, perms);
+                        }
                         let mut rng = rand::rng();
                         let acts = rt
                             .engine
                             .on_plugin_message(uuid, &e.channel, &e.data, now_ms, &mut rng);
                         (rt.udp_handle, acts)
                     };
+                    sync_tick_timer();
                     flush_actions(handle, actions);
                 }
             }
@@ -315,33 +429,55 @@ impl Guest for VoiceChatPlugin {
             None => Vec::new(),
         };
 
-        let (do_hk, do_perms) = {
+        let (do_hk, active_for_perms, pos_plan) = {
             let mut guard = RUNTIME.lock();
             let Some(rt) = guard.as_mut() else {
                 return;
             };
             rt.ticks = rt.ticks.wrapping_add(1);
-            (
-                rt.ticks % HOUSEKEEPING_PERIOD_TICKS == 0,
-                rt.ticks % PERM_REFRESH_PERIOD_TICKS == 0,
-            )
+            let do_hk = rt.ticks % HOUSEKEEPING_PERIOD_TICKS == 0;
+            let do_perms = rt.ticks % PERM_REFRESH_PERIOD_TICKS == 0;
+            let active_for_perms = if do_perms {
+                rt.engine.active_voice_uuids()
+            } else {
+                Vec::new()
+            };
+            let pos_plan = if !rx.is_empty() {
+                let connected = rt.engine.connected_voice_uuids();
+                let total = rt.engine.session_count();
+                if connected.len() < 2 {
+                    None
+                } else if connected.len() <= 8 || connected.len().saturating_mul(3) < total {
+                    let list: Vec<(Uuid, bool)> = connected
+                        .into_iter()
+                        .map(|u| (u, rt.spectators.contains(&u)))
+                        .collect();
+                    Some(Some(list))
+                } else {
+                    Some(None)
+                }
+            } else {
+                None
+            };
+            (do_hk, active_for_perms, pos_plan)
         };
 
-        // Only snapshot player positions when we actually have UDP traffic to route.
-        let positions = if !rx.is_empty() {
-            Some(snapshot_positions())
-        } else {
-            None
+        // Only snapshot player positions when we actually have UDP traffic and >= 2 voice speakers.
+        // Prefer per-participant `player::position` when voice users are a small subset of online players.
+        let positions = match pos_plan {
+            Some(Some(participants)) => Some(snapshot_positions_for(&participants)),
+            Some(None) => Some(snapshot_positions_all()),
+            None => None,
         };
 
-        let refreshed_perms = if do_perms {
+        // Only refresh permissions for players with an active/pending voice session (NOT all online players).
+        let refreshed_perms = if !active_for_perms.is_empty() {
             Some(
-                server::online_players()
+                active_for_perms
                     .into_iter()
-                    .filter_map(|p| {
-                        let uuid = Uuid::parse_str(&p.uuid).ok()?;
-                        let perms = fetch_perms(&p.uuid);
-                        Some((uuid, perms))
+                    .map(|uuid| {
+                        let perms = fetch_perms(&uuid.to_string());
+                        (uuid, perms)
                     })
                     .collect::<Vec<_>>(),
             )
@@ -376,6 +512,9 @@ impl Guest for VoiceChatPlugin {
             acts
         };
 
+        if do_hk {
+            sync_tick_timer();
+        }
         flush_actions(handle, actions);
     }
 }
