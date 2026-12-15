@@ -84,6 +84,8 @@ impl VoiceConfig {
     /// Parse a Java `.properties` string (ignoring `#`/`!` comments and blank lines).
     pub fn parse_properties(text: &str) -> Self {
         let mut cfg = Self::default();
+        let mut explicit_whisper_distance: Option<f64> = None;
+        let mut whisper_multiplier: Option<f64> = None;
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
@@ -120,7 +122,7 @@ impl VoiceConfig {
                         && d.is_finite()
                         && d > 0.0
                     {
-                        cfg.whisper_distance = d;
+                        explicit_whisper_distance = Some(d);
                     }
                 }
                 "whisper_distance_multiplier" => {
@@ -128,7 +130,7 @@ impl VoiceConfig {
                         && m.is_finite()
                         && m > 0.0
                     {
-                        cfg.whisper_distance = cfg.max_voice_distance * m;
+                        whisper_multiplier = Some(m);
                     }
                 }
                 "codec" => cfg.codec = Codec::from_str_lossy(val),
@@ -187,6 +189,11 @@ impl VoiceConfig {
                 }
                 _ => {}
             }
+        }
+        if let Some(d) = explicit_whisper_distance {
+            cfg.whisper_distance = d;
+        } else if let Some(m) = whisper_multiplier {
+            cfg.whisper_distance = cfg.max_voice_distance * m;
         }
         cfg
     }

@@ -11,11 +11,11 @@ use rand::RngCore;
 use uuid::Uuid;
 
 use crate::config::VoiceConfig;
-use crate::crypto::{SECRET_LEN, decrypt_aes_gcm, generate_secret};
+use crate::crypto::{SECRET_LEN, SessionCipher, generate_secret};
 use crate::wire::{
     C2sTcpPacket, COMPATIBILITY_VERSION, ClientGroup, GroupType, MAX_GROUP_NAME_LEN, PlayerState,
-    S2cTcpPacket, SecretPacket, UdpPacket, encode_s2c_udp, minecraft_register_payload,
-    parse_c2s_udp_outer,
+    S2cTcpPacket, SecretPacket, UdpPacket, encode_s2c_udp_inner_with_cipher,
+    encode_s2c_udp_with_cipher, minecraft_register_payload, parse_c2s_udp_outer,
 };
 
 /// Cached player permissions (refreshed on join and periodically off-packet).
@@ -96,6 +96,7 @@ struct PlayerSession {
     joined_at_ms: i64,
     perms: PlayerPerms,
     secret: Option<[u8; SECRET_LEN]>,
+    cipher: Option<SessionCipher>,
     udp_peer: Option<String>,
     authenticated: bool,
     connected: bool,
@@ -241,6 +242,7 @@ impl VoiceEngine {
             joined_at_ms: now_ms,
             perms,
             secret: None,
+            cipher: None,
             udp_peer: None,
             authenticated: false,
             connected: false,
@@ -327,14 +329,34 @@ impl VoiceEngine {
                     return out;
                 }
                 let secret = generate_secret(rng);
-                if let Some(s) = self.sessions.get_mut(&player) {
+                let cipher = SessionCipher::new(&secret);
+                let (disconnected_state, active_group) = if let Some(s) =
+                    self.sessions.get_mut(&player)
+                {
+                    let was_connected = s.connected;
                     s.secret = Some(secret);
+                    s.cipher = Some(cipher);
                     s.authenticated = false;
                     s.connected = false;
                     s.udp_peer = None;
                     s.mod_detected = true;
                     s.last_keepalive_rx_ms = now_ms;
                     s.last_keepalive_tx_ms = now_ms;
+                    if let Some(gid) = s.group_id
+                        && !self.groups.contains_key(&gid)
+                    {
+                        s.group_id = None;
+                    }
+                    (
+                        was_connected.then(|| s.to_player_state()),
+                        s.group_id,
+                    )
+                } else {
+                    (None, None)
+                };
+
+                if let Some(st) = disconnected_state {
+                    self.broadcast_tcp_except(&S2cTcpPacket::PlayerState(st), Some(player), &mut out);
                 }
 
                 let advertised_port = if self.config.port == 0 {
@@ -373,6 +395,16 @@ impl VoiceEngine {
                         if !g.hidden {
                             Self::push_tcp(player, &S2cTcpPacket::AddGroup(g.to_client()), &mut out);
                         }
+                    }
+                    if let Some(gid) = active_group {
+                        Self::push_tcp(
+                            player,
+                            &S2cTcpPacket::JoinedGroup {
+                                group: Some(gid),
+                                wrong_password: false,
+                            },
+                            &mut out,
+                        );
                     }
                 }
             }
@@ -443,11 +475,12 @@ impl VoiceEngine {
                     });
                     return out;
                 }
+                let current_group = self.player_group(player);
                 let Some(group) = self.groups.get(&group_id) else {
                     Self::push_tcp(
                         player,
                         &S2cTcpPacket::JoinedGroup {
-                            group: None,
+                            group: current_group,
                             wrong_password: false,
                         },
                         &mut out,
@@ -459,7 +492,7 @@ impl VoiceEngine {
                         Self::push_tcp(
                             player,
                             &S2cTcpPacket::JoinedGroup {
-                                group: None,
+                                group: current_group,
                                 wrong_password: true,
                             },
                             &mut out,
@@ -488,10 +521,14 @@ impl VoiceEngine {
         let Ok((player_uuid, encrypted)) = parse_c2s_udp_outer(raw) else {
             return out;
         };
-        let Some(secret) = self.sessions.get(&player_uuid).and_then(|s| s.secret) else {
+        let Some((secret, cipher)) = self
+            .sessions
+            .get(&player_uuid)
+            .and_then(|s| Some((s.secret?, s.cipher.as_ref()?.clone())))
+        else {
             return out;
         };
-        let Ok(plaintext) = decrypt_aes_gcm(&secret, encrypted) else {
+        let Ok(plaintext) = cipher.decrypt(encrypted) else {
             return out;
         };
         let Ok(pkt) = UdpPacket::decode_inner(&plaintext) else {
@@ -512,7 +549,9 @@ impl VoiceEngine {
                     s.last_keepalive_rx_ms = now_ms;
                     s.last_keepalive_tx_ms = now_ms;
                 }
-                if let Ok(bytes) = encode_s2c_udp(&secret, &UdpPacket::AuthenticateAck, rng) {
+                if let Ok(bytes) =
+                    encode_s2c_udp_with_cipher(&cipher, &UdpPacket::AuthenticateAck, rng)
+                {
                     out.push(EngineAction::SendUdp {
                         peer: peer.to_string(),
                         data: bytes,
@@ -532,7 +571,9 @@ impl VoiceEngine {
                 if !authed {
                     return out;
                 }
-                if let Ok(bytes) = encode_s2c_udp(&secret, &UdpPacket::ConnectionCheckAck, rng) {
+                if let Ok(bytes) =
+                    encode_s2c_udp_with_cipher(&cipher, &UdpPacket::ConnectionCheckAck, rng)
+                {
                     out.push(EngineAction::SendUdp {
                         peer: peer.to_string(),
                         data: bytes,
@@ -564,7 +605,7 @@ impl VoiceEngine {
                     return out;
                 }
                 if let Ok(bytes) =
-                    encode_s2c_udp(&secret, &UdpPacket::Ping { id, timestamp }, rng)
+                    encode_s2c_udp_with_cipher(&cipher, &UdpPacket::Ping { id, timestamp }, rng)
                 {
                     out.push(EngineAction::SendUdp {
                         peer: peer.to_string(),
@@ -638,30 +679,35 @@ impl VoiceEngine {
                 .groups
                 .get(&gid)
                 .map_or(GroupType::Normal, |g| g.group_type);
-            let group_pkt = UdpPacket::GroupSound {
-                channel_id: sender_uuid,
-                sender: sender_uuid,
-                data: audio_data.clone(),
-                sequence_number,
-                category: None,
-            };
             // Send to every other connected, non-disabled member of the same group.
-            let targets: Vec<(Uuid, String, [u8; SECRET_LEN], bool)> = self
+            let targets: Vec<(Uuid, String, SessionCipher, bool)> = self
                 .sessions
                 .values()
                 .filter(|r| r.uuid != sender_uuid && r.connected && !r.disabled && r.group_id == Some(gid))
-                .filter_map(|r| Some((r.uuid, r.udp_peer.clone()?, r.secret?, r.perms.listen)))
+                .filter_map(|r| Some((r.uuid, r.udp_peer.clone()?, r.cipher.as_ref()?.clone(), r.perms.listen)))
                 .collect();
-            for (recv_uuid, recv_peer, recv_secret, can_listen) in targets {
-                if !can_listen {
-                    self.maybe_warn_no_listen(recv_uuid, now_ms, out);
-                    continue;
+            if !targets.is_empty() {
+                let group_inner = UdpPacket::GroupSound {
+                    channel_id: sender_uuid,
+                    sender: sender_uuid,
+                    data: audio_data.clone(),
+                    sequence_number,
+                    category: None,
                 }
-                if let Ok(bytes) = encode_s2c_udp(&recv_secret, &group_pkt, rng) {
-                    out.push(EngineAction::SendUdp {
-                        peer: recv_peer,
-                        data: bytes,
-                    });
+                .encode_inner();
+                for (recv_uuid, recv_peer, recv_cipher, can_listen) in targets {
+                    if !can_listen {
+                        self.maybe_warn_no_listen(recv_uuid, now_ms, out);
+                        continue;
+                    }
+                    if let Ok(bytes) =
+                        encode_s2c_udp_inner_with_cipher(&recv_cipher, &group_inner, rng)
+                    {
+                        out.push(EngineAction::SendUdp {
+                            peer: recv_peer,
+                            data: bytes,
+                        });
+                    }
                 }
             }
             route_proximity = group_type == GroupType::Open;
@@ -687,17 +733,7 @@ impl VoiceEngine {
         };
         let range_sq = effective_range * effective_range;
 
-        let sound_pkt = UdpPacket::PlayerSound {
-            channel_id: sender_uuid,
-            sender: sender_uuid,
-            data: audio_data,
-            sequence_number,
-            distance: distance as f32,
-            whispering,
-            category: None,
-        };
-
-        let mut recipients: Vec<(Uuid, String, [u8; SECRET_LEN], bool)> = Vec::new();
+        let mut recipients: Vec<(Uuid, String, SessionCipher, bool)> = Vec::new();
         for recv in self.sessions.values() {
             if recv.uuid == sender_uuid || !recv.connected || recv.disabled {
                 continue;
@@ -732,17 +768,37 @@ impl VoiceEngine {
             if dx * dx + dy * dy + dz * dz > range_sq {
                 continue;
             }
-            if let (Some(recv_peer), Some(recv_secret)) = (&recv.udp_peer, recv.secret) {
-                recipients.push((recv.uuid, recv_peer.clone(), recv_secret, recv.perms.listen));
+            if let (Some(recv_peer), Some(recv_cipher)) = (&recv.udp_peer, &recv.cipher) {
+                recipients.push((
+                    recv.uuid,
+                    recv_peer.clone(),
+                    recv_cipher.clone(),
+                    recv.perms.listen,
+                ));
             }
         }
 
-        for (recv_uuid, recv_peer, recv_secret, can_listen) in recipients {
+        if recipients.is_empty() {
+            return;
+        }
+
+        let sound_inner = UdpPacket::PlayerSound {
+            channel_id: sender_uuid,
+            sender: sender_uuid,
+            data: audio_data,
+            sequence_number,
+            distance: distance as f32,
+            whispering,
+            category: None,
+        }
+        .encode_inner();
+
+        for (recv_uuid, recv_peer, recv_cipher, can_listen) in recipients {
             if !can_listen {
                 self.maybe_warn_no_listen(recv_uuid, now_ms, out);
                 continue;
             }
-            if let Ok(bytes) = encode_s2c_udp(&recv_secret, &sound_pkt, rng) {
+            if let Ok(bytes) = encode_s2c_udp_inner_with_cipher(&recv_cipher, &sound_inner, rng) {
                 out.push(EngineAction::SendUdp {
                     peer: recv_peer,
                     data: bytes,
@@ -774,8 +830,9 @@ impl VoiceEngine {
                     }
                 } else if now_ms.saturating_sub(sess.last_keepalive_tx_ms) >= keep_alive_interval {
                     sess.last_keepalive_tx_ms = now_ms;
-                    if let (Some(peer), Some(secret)) = (&sess.udp_peer, sess.secret)
-                        && let Ok(bytes) = encode_s2c_udp(&secret, &UdpPacket::KeepAlive, rng)
+                    if let (Some(peer), Some(cipher)) = (&sess.udp_peer, &sess.cipher)
+                        && let Ok(bytes) =
+                            encode_s2c_udp_with_cipher(cipher, &UdpPacket::KeepAlive, rng)
                     {
                         out.push(EngineAction::SendUdp {
                             peer: peer.clone(),

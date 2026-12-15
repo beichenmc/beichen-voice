@@ -504,4 +504,240 @@ mod tests {
         assert_eq!(acts.len(), 1);
         assert!(!forced.needs_tick_timer());
     }
+
+    #[test]
+    fn failed_set_group_preserves_existing_group_without_desync() {
+        let mut rng = test_rng();
+        let mut engine = VoiceEngine::new(VoiceConfig::default(), 24454);
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let _s_a = connect_client(&mut engine, alice, "Alice", "127.0.0.1:41001", 1000, &mut rng);
+        let _s_b = connect_client(&mut engine, bob, "Bob", "127.0.0.1:41002", 1000, &mut rng);
+
+        // Alice creates Group A, Bob creates password-protected Group B.
+        let (ch, cg_a) = C2sTcpPacket::CreateGroup {
+            name: "GroupA".into(),
+            password: None,
+            group_type: GroupType::Normal,
+        }
+        .encode();
+        engine.on_plugin_message(alice, ch, &cg_a, 1100, &mut rng);
+        let gid_a = engine.player_group(alice).expect("Alice in Group A");
+
+        let (ch, cg_b) = C2sTcpPacket::CreateGroup {
+            name: "GroupB".into(),
+            password: Some("secretpw".into()),
+            group_type: GroupType::Normal,
+        }
+        .encode();
+        engine.on_plugin_message(bob, ch, &cg_b, 1110, &mut rng);
+        let gid_b = engine.player_group(bob).expect("Bob in Group B");
+
+        // Alice tries to join Group B with wrong password -> must stay in Group A and receive JoinedGroup(Some(gid_a), true).
+        let (ch, sg_bad) = C2sTcpPacket::SetGroup {
+            group_id: gid_b,
+            password: Some("wrong".into()),
+        }
+        .encode();
+        let res_bad = engine.on_plugin_message(alice, ch, &sg_bad, 1120, &mut rng);
+        assert!(res_bad.iter().any(|a| matches!(
+            a,
+            EngineAction::SendPluginMessage { player, channel, data }
+                if *player == alice
+                    && matches!(
+                        S2cTcpPacket::decode(channel, data),
+                        Ok(S2cTcpPacket::JoinedGroup { group: Some(g), wrong_password: true }) if g == gid_a
+                    )
+        )));
+        assert_eq!(engine.player_group(alice), Some(gid_a));
+
+        // Alice tries to join a destroyed/non-existent group -> must stay in Group A and receive JoinedGroup(Some(gid_a), false).
+        let (ch, sg_missing) = C2sTcpPacket::SetGroup {
+            group_id: Uuid::new_v4(),
+            password: None,
+        }
+        .encode();
+        let res_missing = engine.on_plugin_message(alice, ch, &sg_missing, 1130, &mut rng);
+        assert!(res_missing.iter().any(|a| matches!(
+            a,
+            EngineAction::SendPluginMessage { player, channel, data }
+                if *player == alice
+                    && matches!(
+                        S2cTcpPacket::decode(channel, data),
+                        Ok(S2cTcpPacket::JoinedGroup { group: Some(g), wrong_password: false }) if g == gid_a
+                    )
+        )));
+        assert_eq!(engine.player_group(alice), Some(gid_a));
+    }
+
+    #[test]
+    fn request_secret_reconnect_broadcasts_disconnect_and_resyncs_group() {
+        let mut rng = test_rng();
+        let mut engine = VoiceEngine::new(VoiceConfig::default(), 24454);
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let _s_a = connect_client(&mut engine, alice, "Alice", "127.0.0.1:42001", 1000, &mut rng);
+        let _s_b = connect_client(&mut engine, bob, "Bob", "127.0.0.1:42002", 1000, &mut rng);
+
+        // Alice creates a group.
+        let (ch, cg) = C2sTcpPacket::CreateGroup {
+            name: "Squad".into(),
+            password: None,
+            group_type: GroupType::Open,
+        }
+        .encode();
+        engine.on_plugin_message(alice, ch, &cg, 1200, &mut rng);
+        let gid = engine.player_group(alice).expect("Alice in Squad");
+
+        // Alice re-initiates handshake with RequestSecret -> Bob sees disconnected PlayerState,
+        // and Alice receives JoinedGroup(Some(gid)) to stay in sync.
+        let (ch, req) = C2sTcpPacket::RequestSecret {
+            compatibility_version: COMPATIBILITY_VERSION,
+        }
+        .encode();
+        let acts = engine.on_plugin_message(alice, ch, &req, 1300, &mut rng);
+        assert!(!engine.is_connected(alice));
+        assert!(acts.iter().any(|a| matches!(
+            a,
+            EngineAction::SendPluginMessage { player, channel, data }
+                if *player == bob
+                    && matches!(
+                        S2cTcpPacket::decode(channel, data),
+                        Ok(S2cTcpPacket::PlayerState(st)) if st.uuid == alice && st.disconnected
+                    )
+        )));
+        assert!(acts.iter().any(|a| matches!(
+            a,
+            EngineAction::SendPluginMessage { player, channel, data }
+                if *player == alice
+                    && matches!(
+                        S2cTcpPacket::decode(channel, data),
+                        Ok(S2cTcpPacket::JoinedGroup { group: Some(g), wrong_password: false }) if g == gid
+                    )
+        )));
+    }
+
+    #[test]
+    fn open_and_normal_group_routing_and_empty_end_of_speech_frame() {
+        let mut rng = test_rng();
+        let mut engine = VoiceEngine::new(VoiceConfig::default(), 24454);
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let carol = Uuid::new_v4();
+        let s_a = connect_client(&mut engine, alice, "Alice", "127.0.0.1:43001", 1000, &mut rng);
+        let s_b = connect_client(&mut engine, bob, "Bob", "127.0.0.1:43002", 1000, &mut rng);
+        let s_c = connect_client(&mut engine, carol, "Carol", "127.0.0.1:43003", 1000, &mut rng);
+
+        // Alice & Bob in OPEN group (100m apart); Carol outside group, 5m from Alice.
+        engine.update_positions(vec![
+            PlayerPos { uuid: alice, world: "minecraft:overworld".into(), x: 0.0, y: 64.0, z: 0.0, is_spectator: false },
+            PlayerPos { uuid: bob, world: "minecraft:overworld".into(), x: 100.0, y: 64.0, z: 0.0, is_spectator: false },
+            PlayerPos { uuid: carol, world: "minecraft:overworld".into(), x: 5.0, y: 64.0, z: 0.0, is_spectator: false },
+        ]);
+
+        let (ch, cg) = C2sTcpPacket::CreateGroup {
+            name: "OpenSquad".into(),
+            password: None,
+            group_type: GroupType::Open,
+        }
+        .encode();
+        engine.on_plugin_message(alice, ch, &cg, 1100, &mut rng);
+        let gid = engine.player_group(alice).unwrap();
+        let (ch, sg) = C2sTcpPacket::SetGroup {
+            group_id: gid,
+            password: None,
+        }
+        .encode();
+        engine.on_plugin_message(bob, ch, &sg, 1110, &mut rng);
+
+        // Alice sends 0-byte end-of-speech frame -> Bob gets GroupSound, Carol gets PlayerSound.
+        let eos = encode_c2s_udp(
+            alice,
+            &s_a,
+            &UdpPacket::Mic {
+                data: Vec::new(),
+                sequence_number: 50,
+                whispering: false,
+            },
+            &mut rng,
+        )
+        .unwrap();
+        let out = engine.on_udp_datagram("127.0.0.1:43001", &eos, 1120, &mut rng);
+        assert_eq!(out.len(), 2);
+        let mut got_bob_group = false;
+        let mut got_carol_prox = false;
+        for act in &out {
+            if let EngineAction::SendUdp { peer, data } = act {
+                if peer == "127.0.0.1:43002" {
+                    let pkt = decode_s2c_udp(&s_b, data).unwrap();
+                    assert!(matches!(pkt, UdpPacket::GroupSound { sender, data, sequence_number: 50, .. } if sender == alice && data.is_empty()));
+                    got_bob_group = true;
+                } else if peer == "127.0.0.1:43003" {
+                    let pkt = decode_s2c_udp(&s_c, data).unwrap();
+                    assert!(matches!(pkt, UdpPacket::PlayerSound { sender, data, sequence_number: 50, .. } if sender == alice && data.is_empty()));
+                    got_carol_prox = true;
+                }
+            }
+        }
+        assert!(got_bob_group && got_carol_prox);
+    }
+
+    #[test]
+    fn config_whisper_distance_order_independence_and_port_only_host() {
+        // Legacy whisper_distance_multiplier before max_voice_distance must still use parsed max_voice_distance.
+        let legacy = "whisper_distance_multiplier=0.5\nmax_voice_distance=64.0\nvoice_host=:24454\n";
+        let cfg = VoiceConfig::parse_properties(legacy);
+        assert_eq!(cfg.max_voice_distance, 64.0);
+        assert_eq!(cfg.whisper_distance, 32.0);
+        assert_eq!(cfg.voice_host, ":24454");
+
+        // Explicit whisper_distance always takes precedence over deprecated whisper_distance_multiplier.
+        let both = "whisper_distance=12.0\nwhisper_distance_multiplier=0.5\nmax_voice_distance=64.0\n";
+        let cfg2 = VoiceConfig::parse_properties(both);
+        assert_eq!(cfg2.whisper_distance, 12.0);
+    }
+
+    #[test]
+    fn s2c_udp_rejects_oversized_payload_and_ping_respects_config() {
+        use crate::crypto::SessionCipher;
+        use crate::wire::{MAX_ENCRYPTED_PAYLOAD_SIZE, encode_s2c_udp_inner_with_cipher};
+
+        let mut rng = test_rng();
+        let secret = generate_secret(&mut rng);
+        let cipher = SessionCipher::new(&secret);
+
+        // Oversized inner payload must be rejected before sending.
+        let oversized = vec![0xAA; MAX_ENCRYPTED_PAYLOAD_SIZE];
+        assert!(encode_s2c_udp_inner_with_cipher(&cipher, &oversized, &mut rng).is_err());
+
+        // Ping enabled vs disabled.
+        let mut cfg = VoiceConfig::default();
+        cfg.allow_pings = false;
+        let mut engine = VoiceEngine::new(cfg, 24454);
+        let alice = Uuid::new_v4();
+        let s_a = connect_client(&mut engine, alice, "Alice", "127.0.0.1:44001", 1000, &mut rng);
+        let ping_raw = encode_c2s_udp(
+            alice,
+            &s_a,
+            &UdpPacket::Ping {
+                id: Uuid::new_v4(),
+                timestamp: 9999,
+            },
+            &mut rng,
+        )
+        .unwrap();
+        assert!(engine.on_udp_datagram("127.0.0.1:44001", &ping_raw, 1050, &mut rng).is_empty());
+
+        engine.config.allow_pings = true;
+        let out = engine.on_udp_datagram("127.0.0.1:44001", &ping_raw, 1060, &mut rng);
+        assert_eq!(out.len(), 1);
+        if let EngineAction::SendUdp { data, .. } = &out[0] {
+            assert!(matches!(
+                decode_s2c_udp(&s_a, data).unwrap(),
+                UdpPacket::Ping { timestamp: 9999, .. }
+            ));
+        } else {
+            panic!("expected Ping echo");
+        }
+    }
 }

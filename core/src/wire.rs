@@ -9,7 +9,7 @@
 use uuid::Uuid;
 
 use crate::config::Codec;
-use crate::crypto::{SECRET_LEN, decrypt_aes_gcm, encrypt_aes_gcm};
+use crate::crypto::{IV_LEN, SECRET_LEN, SessionCipher, TAG_LEN, decrypt_aes_gcm, encrypt_aes_gcm};
 use rand::RngCore;
 
 pub const COMPATIBILITY_VERSION: i32 = 20;
@@ -914,18 +914,48 @@ pub fn encode_c2s_udp(
     Ok(w.into_bytes())
 }
 
+/// Encode a pre-serialized S2C UDP inner payload using a cached [`SessionCipher`]:
+/// `[MAGIC_BYTE][VarInt len][AES-128-GCM(inner)]` in a single allocation.
+///
+/// Rejects payloads whose encrypted size would exceed [`MAX_ENCRYPTED_PAYLOAD_SIZE`].
+pub fn encode_s2c_udp_inner_with_cipher(
+    cipher: &SessionCipher,
+    inner: &[u8],
+    rng: &mut impl RngCore,
+) -> Result<Vec<u8>, &'static str> {
+    let encrypted_len = IV_LEN
+        .checked_add(inner.len())
+        .and_then(|n| n.checked_add(TAG_LEN))
+        .ok_or("S2C UDP payload length overflow")?;
+    if encrypted_len > MAX_ENCRYPTED_PAYLOAD_SIZE {
+        return Err("S2C UDP payload exceeds MAX_ENCRYPTED_PAYLOAD_SIZE");
+    }
+    let mut w = BufWriter::with_capacity(1 + 5 + encrypted_len);
+    w.write_u8(MAGIC_BYTE);
+    w.write_varint(encrypted_len as i32);
+    let mut out = w.into_bytes();
+    cipher.encrypt_append(inner, rng, &mut out)?;
+    Ok(out)
+}
+
+/// Encode an S2C UDP datagram using a cached [`SessionCipher`].
+pub fn encode_s2c_udp_with_cipher(
+    cipher: &SessionCipher,
+    packet: &UdpPacket,
+    rng: &mut impl RngCore,
+) -> Result<Vec<u8>, &'static str> {
+    let inner = packet.encode_inner();
+    encode_s2c_udp_inner_with_cipher(cipher, &inner, rng)
+}
+
 /// Encode an S2C UDP datagram: `[MAGIC_BYTE][VarInt len][AES-128-GCM(inner)]`.
 pub fn encode_s2c_udp(
     secret: &[u8; SECRET_LEN],
     packet: &UdpPacket,
     rng: &mut impl RngCore,
 ) -> Result<Vec<u8>, &'static str> {
-    let inner = packet.encode_inner();
-    let encrypted = encrypt_aes_gcm(secret, &inner, rng)?;
-    let mut w = BufWriter::with_capacity(1 + 2 + encrypted.len());
-    w.write_u8(MAGIC_BYTE);
-    w.write_byte_array(&encrypted);
-    Ok(w.into_bytes())
+    let cipher = SessionCipher::new(secret);
+    encode_s2c_udp_with_cipher(&cipher, packet, rng)
 }
 
 /// Decode an S2C UDP datagram (used by synthetic clients in tests).
