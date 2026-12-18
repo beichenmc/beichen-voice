@@ -129,6 +129,17 @@ fn sync_tick_timer() {
     }
 }
 
+/// Render MiniMessage to MC 26.4 JSON while protecting `<player>` placeholders
+/// from being stripped by older `beichen-plugin-fmt` releases (pre-v0.4.14).
+fn render_mm(mm: &str) -> String {
+    if !mm.contains("<player>") {
+        return beichen_plugin_fmt::minimessage_to_json(mm);
+    }
+    const SENTINEL: &str = "__BC_PLAYER_ARG__";
+    let protected = mm.replace("<player>", SENTINEL);
+    beichen_plugin_fmt::minimessage_to_json(&protected).replace(SENTINEL, "<player>")
+}
+
 fn flush_actions(udp_handle: Option<u64>, actions: Vec<EngineAction>) {
     let mut udp_out: Vec<Datagram> = Vec::new();
     for act in actions {
@@ -148,7 +159,7 @@ fn flush_actions(udp_handle: Option<u64>, actions: Vec<EngineAction>) {
                 minimessage,
             } => {
                 let target = ChatTarget::Player(uuid.to_string());
-                server::send_chat(&target, &beichen_plugin_fmt::minimessage_to_json(&minimessage));
+                server::send_chat(&target, &render_mm(&minimessage));
             }
             EngineAction::KickPlayer {
                 player: uuid,
@@ -156,7 +167,7 @@ fn flush_actions(udp_handle: Option<u64>, actions: Vec<EngineAction>) {
             } => {
                 player::kick(
                     &uuid.to_string(),
-                    &beichen_plugin_fmt::minimessage_to_json(&reason_mm),
+                    &render_mm(&reason_mm),
                 );
             }
         }
@@ -380,7 +391,7 @@ impl Guest for VoiceChatPlugin {
         } else {
             ChatTarget::Player(sender.player.unwrap_or(sender.name))
         };
-        server::send_chat(&target, &beichen_plugin_fmt::minimessage_to_json(&reply));
+        server::send_chat(&target, &render_mm(&reply));
         flush_actions(handle, actions);
         true
     }

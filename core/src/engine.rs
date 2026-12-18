@@ -323,7 +323,7 @@ impl VoiceEngine {
                     out.push(EngineAction::SendChat {
                         player,
                         minimessage: format!(
-                            "<red>Voice chat protocol version mismatch (client compat {compatibility_version}, server expects {COMPATIBILITY_VERSION}).</red>"
+                            "<gold>[VoiceChat]</gold> <red>Voice chat protocol version mismatch (client compat {compatibility_version}, server expects {COMPATIBILITY_VERSION}).</red>"
                         ),
                     });
                     return out;
@@ -433,7 +433,7 @@ impl VoiceEngine {
                 if !can_groups {
                     out.push(EngineAction::SendChat {
                         player,
-                        minimessage: "<red>You don't have permission to use voice groups.</red>"
+                        minimessage: "<gold>[VoiceChat]</gold> <red>You don't have permission to use voice groups.</red>"
                             .to_string(),
                     });
                     return out;
@@ -470,7 +470,7 @@ impl VoiceEngine {
                 if !can_groups {
                     out.push(EngineAction::SendChat {
                         player,
-                        minimessage: "<red>You don't have permission to join voice groups.</red>"
+                        minimessage: "<gold>[VoiceChat]</gold> <red>You don't have permission to join voice groups.</red>"
                             .to_string(),
                     });
                     return out;
@@ -665,7 +665,7 @@ impl VoiceEngine {
             if can_speak_warn {
                 out.push(EngineAction::SendChat {
                     player: sender_uuid,
-                    minimessage: "<red>You don't have permission to speak in voice chat.</red>"
+                    minimessage: "<gold>[VoiceChat]</gold> <red>You don't have permission to speak in voice chat.</red>"
                         .to_string(),
                 });
             }
@@ -856,7 +856,7 @@ impl VoiceEngine {
         for uuid in kicks {
             out.push(EngineAction::KickPlayer {
                 player: uuid,
-                reason_mm: "<red>You must have a compatible voice chat client (compat v20) connected to play on this server.</red>".to_string(),
+                reason_mm: "<gold>[VoiceChat]</gold> <red>You must have a compatible voice chat client (compat v20) connected to play on this server.</red>".to_string(),
             });
         }
         out
@@ -873,12 +873,12 @@ impl VoiceEngine {
         let sub = args.first().map(|s| s.to_ascii_lowercase());
         match sub.as_deref() {
             None | Some("help") => (
-                "<gold>Beichen Voice (compat v20)</gold> <gray>—</gray> <yellow>/voicechat status | test <player> | leave | list</yellow>".to_string(),
+                "<gold>[VoiceChat]</gold> <gray>Commands:</gray> <yellow>/voicechat status | test <player> | leave | list</yellow> <dark_gray>(compat v20)</dark_gray>".to_string(),
                 out,
             ),
             Some("status") => {
                 let msg = format!(
-                    "<gold>[VoiceChat]</gold> <green>{}</green>/<white>{}</white> connected, <aqua>{}</aqua> groups, UDP port <yellow>{}</yellow>, distance <yellow>{:.0}m</yellow> (whisper <yellow>{:.0}m</yellow>).",
+                    "<gold>[VoiceChat]</gold> <green>{}</green><gray>/</gray><white>{}</white> <gray>connected,</gray> <aqua>{}</aqua> <gray>groups, UDP port</gray> <yellow>{}</yellow><gray>, distance</gray> <yellow>{:.0}m</yellow> <gray>(whisper</gray> <yellow>{:.0}m</yellow><gray>).</gray>",
                     self.connected_count(),
                     self.session_count(),
                     self.group_count(),
@@ -891,12 +891,12 @@ impl VoiceEngine {
             Some("test") => {
                 if !is_admin {
                     return (
-                        "<red>You don't have permission to run /voicechat test.</red>".to_string(),
+                        "<gold>[VoiceChat]</gold> <red>You don't have permission to run /voicechat test.</red>".to_string(),
                         out,
                     );
                 }
                 let Some(target_name) = args.get(1) else {
-                    return ("<red>Usage: /voicechat test <player></red>".to_string(), out);
+                    return ("<gold>[VoiceChat]</gold> <yellow>Usage: /voicechat test <player></yellow>".to_string(), out);
                 };
                 let found = self
                     .sessions
@@ -904,25 +904,25 @@ impl VoiceEngine {
                     .find(|s| s.name.eq_ignore_ascii_case(target_name));
                 match found {
                     None => (
-                        format!("<red>Player '{target_name}' is not online.</red>"),
+                        format!("<gold>[VoiceChat]</gold> <red>Player '{target_name}' is not online.</red>"),
                         out,
                     ),
                     Some(s) => {
                         let status = if s.connected {
                             format!(
-                                "<green>{} is connected to voice chat</green> <gray>(disabled={}, peer={})</gray>",
+                                "<gold>[VoiceChat]</gold> <green>{} is connected to voice chat</green> <gray>(disabled={}, peer={})</gray>",
                                 s.name,
                                 s.disabled,
                                 s.udp_peer.as_deref().unwrap_or("none")
                             )
                         } else if s.mod_detected {
                             format!(
-                                "<yellow>{} has Simple Voice Chat installed, but UDP is NOT connected yet.</yellow>",
+                                "<gold>[VoiceChat]</gold> <yellow>{} has Simple Voice Chat installed, but UDP is NOT connected yet.</yellow>",
                                 s.name
                             )
                         } else {
                             format!(
-                                "<red>{} does not have Simple Voice Chat installed.</red>",
+                                "<gold>[VoiceChat]</gold> <red>{} does not have Simple Voice Chat installed.</red>",
                                 s.name
                             )
                         };
@@ -939,11 +939,11 @@ impl VoiceEngine {
                     .collect();
                 names.sort();
                 if names.is_empty() {
-                    ("<gray>No players currently connected to voice chat.</gray>".to_string(), out)
+                    ("<gold>[VoiceChat]</gold> <gray>No players currently connected to voice chat.</gray>".to_string(), out)
                 } else {
                     (
                         format!(
-                            "<gold>Connected ({}):</gold> <white>{}</white>",
+                            "<gold>[VoiceChat]</gold> <green>Connected ({}):</green> <white>{}</white>",
                             names.len(),
                             names.join(", ")
                         ),
@@ -953,16 +953,16 @@ impl VoiceEngine {
             }
             Some("leave") => {
                 let Some(uuid) = sender_uuid else {
-                    return ("<red>Only players can leave a voice group.</red>".to_string(), out);
+                    return ("<gold>[VoiceChat]</gold> <red>Only players can leave a voice group.</red>".to_string(), out);
                 };
                 if self.player_group(uuid).is_none() {
-                    return ("<gray>You are not in a voice group.</gray>".to_string(), out);
+                    return ("<gold>[VoiceChat]</gold> <gray>You are not in a voice group.</gray>".to_string(), out);
                 }
                 self.move_player_to_group(uuid, None, false, &mut out);
-                ("<green>Left voice group.</green>".to_string(), out)
+                ("<gold>[VoiceChat]</gold> <green>Left voice group.</green>".to_string(), out)
             }
             Some(other) => (
-                format!("<red>Unknown voicechat subcommand '{other}'. Try /voicechat help.</red>"),
+                format!("<gold>[VoiceChat]</gold> <red>Unknown voicechat subcommand '{other}'. Try /voicechat help.</red>"),
                 out,
             ),
         }
@@ -1018,7 +1018,7 @@ impl VoiceEngine {
             s.last_no_listen_warn_ms = now_ms;
             out.push(EngineAction::SendChat {
                 player,
-                minimessage: "<red>You don't have permission to listen to voice chat.</red>"
+                minimessage: "<gold>[VoiceChat]</gold> <red>You don't have permission to listen to voice chat.</red>"
                     .to_string(),
             });
         }
