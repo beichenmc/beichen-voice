@@ -13,7 +13,7 @@ publish = false
 mc-nbt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
 mc-protocol = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
 mc-data = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
-beichen-plugin-fmt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+beichen-plugin-fmt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.4.14" }
 beichen-plugin-bindings = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
 beichen-plugin-types = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
 beichen-menu = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }

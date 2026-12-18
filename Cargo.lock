@@ -53,8 +53,8 @@ dependencies = [
 
 [[package]]
 name = "beichen-plugin-fmt"
-version = "0.3.0"
-source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.3.0-mc26.4#0dbf2c98a9cfb5d5cc80f6a7228c4f53569a90d5"
+version = "0.4.14"
+source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.4.14#bdec769e691462e38c9cb2b42e40f2284fd567a4"
 
 [[package]]
 name = "bitflags"
