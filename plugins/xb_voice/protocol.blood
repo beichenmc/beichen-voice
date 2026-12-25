@@ -1,0 +1,798 @@
+/// Simple Voice Chat compat v20 binary wire codec (`voicechat:*` plugin channels).
+///
+/// Independent clean-room implementation for XBeichen (`caps: []`, zero host access).
+/// All encoding and decoding is strictly bounds-checked so untrusted client payloads
+/// fail cleanly with `VoiceError` instead of trapping.
+namespace xb_voice
+
+pub const COMPAT_VERSION_MIN: i32 = 18i32
+pub const COMPAT_VERSION: i32 = 20i32
+pub const DEFAULT_UDP_PORT: i32 = 24454i32
+pub const DEFAULT_MTU_SIZE: i32 = 1024i32
+pub const DEFAULT_VOICE_DISTANCE: f64 = 48.0
+pub const DEFAULT_WHISPER_DISTANCE: f64 = 24.0
+pub const DEFAULT_KEEP_ALIVE_MS: i32 = 1000i32
+pub const DEFAULT_ALLOW_RECORDING: bool = true
+pub const DEFAULT_GROUPS_ENABLED: bool = true
+pub const DEFAULT_VOICE_HOST: str = ""
+
+pub const SECRET_LEN: u64 = 16
+pub const MAX_GROUP_NAME_LEN: u64 = 24
+pub const MAX_GROUP_NAME_WIRE_LEN: u64 = 512
+pub const MAX_PASSWORD_LEN: u64 = 512
+pub const MAX_STRING_LEN: u64 = 32767
+pub const MAX_PLAYER_STATES: i32 = 10000i32
+
+// Simple Voice Chat control-plane plugin channels.
+pub const CH_REQUEST_SECRET: str = "voicechat:request_secret"
+pub const CH_SECRET: str = "voicechat:secret"
+pub const CH_STATE: str = "voicechat:state"
+pub const CH_STATES: str = "voicechat:states"
+pub const CH_UPDATE_STATE: str = "voicechat:update_state"
+pub const CH_REMOVE_STATE: str = "voicechat:remove_state"
+pub const CH_CREATE_GROUP: str = "voicechat:create_group"
+pub const CH_ADD_GROUP: str = "voicechat:add_group"
+pub const CH_REMOVE_GROUP: str = "voicechat:remove_group"
+pub const CH_SET_GROUP: str = "voicechat:set_group"
+pub const CH_JOINED_GROUP: str = "voicechat:joined_group"
+pub const CH_LEAVE_GROUP: str = "voicechat:leave_group"
+
+@derive(Copy, Eq, Show)
+pub enum VoiceError {
+    UnexpectedEof
+    VarIntTooLong
+    StringTooLong
+    InvalidUtf8
+    InvalidCodec
+    InvalidCount
+    InvalidSecretLen
+    UnknownChannel
+    IncompatibleVersion
+}
+
+/// 128-bit UUID representation stored as two big-endian `u64` words.
+@derive(Copy, Eq, Hash, Show)
+pub struct Uuid128 {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+pub fn Uuid128.nil() -> Uuid128 {
+    Uuid128 { hi: 0u64, lo: 0u64 }
+}
+
+pub fn Uuid128.new(hi: u64, lo: u64) -> Uuid128 {
+    Uuid128 { hi, lo }
+}
+
+pub fn Uuid128.is_nil(u: Uuid128) -> bool {
+    u.hi == 0u64 && u.lo == 0u64
+}
+
+priv fn hex_digit_lower(n: u64) -> u8 {
+    let d = (n & 0xFu64).to_u8()
+    if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn push_hex_u64(v: u64, digits: u64, mut out: std.bytes.Bytes) {
+    loop (i: u64 = 0) {
+        if i >= digits { break }
+        let shift = (digits - 1 - i) * 4
+        out.push_byte(hex_digit_lower(v >> shift))
+        continue(i + 1)
+    }
+}
+
+pub fn Uuid128.to_dashed_str(u: Uuid128) -> str {
+    let out = std.bytes.Bytes.with_capacity(36)
+    push_hex_u64(u.hi >> 32, 8, mut out)
+    out.push_byte(45u8)
+    push_hex_u64(u.hi >> 16, 4, mut out)
+    out.push_byte(45u8)
+    push_hex_u64(u.hi, 4, mut out)
+    out.push_byte(45u8)
+    push_hex_u64(u.lo >> 48, 4, mut out)
+    out.push_byte(45u8)
+    push_hex_u64(u.lo, 12, mut out)
+    out.into_str_lossy()
+}
+
+/// Parses a dashed (36-char) or compact (32-char) hexadecimal UUID.
+pub fn Uuid128.parse(s: str) -> Option<Uuid128> {
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    let nibbles: u64 = 0u64
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == 45u8 {
+            continue
+        }
+        let .Some(nib) = parse_hex_nibble(b) else {
+            return .None
+        }
+        if nibbles >= 32u64 {
+            return .None
+        }
+        if nibbles < 16u64 {
+            hi = (hi << 4) | nib
+        } else {
+            lo = (lo << 4) | nib
+        }
+        nibbles += 1u64
+    }
+    if nibbles != 32u64 {
+        return .None
+    }
+    .Some(Uuid128 { hi, lo })
+}
+
+@overflow(wrap)
+priv fn fnv1a_64_mix(seed: u64, data: str) -> u64 {
+    let h = seed
+    let n = data.len()
+    for i in 0..n {
+        h = (h ^ data.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    let z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+/// Parses `s` if it is a valid UUID, otherwise derives a stable deterministic UUIDv4-shaped ID.
+pub fn Uuid128.from_str_or_derive(s: str) -> Uuid128 {
+    if Uuid128.parse(s) is .Some(u) {
+        return u
+    }
+    let h1 = splitmix64(fnv1a_64_mix(0xcbf29ce484222325u64, s))
+    let h2 = splitmix64(fnv1a_64_mix(h1 ^ 0x517cc1b727220a95u64, s))
+    let hi = (h1 & 0xFFFF_FFFF_FFFF_0FFFu64) | 0x0000_0000_0000_4000u64
+    let lo = (h2 & 0x3FFF_FFFF_FFFF_FFFFu64) | 0x8000_0000_0000_0000u64
+    Uuid128 { hi, lo }
+}
+
+/// Derives a deterministic UUIDv4-shaped ID for newly created voice groups.
+@overflow(wrap)
+pub fn derive_group_uuid(seq: u64, name: str, creator_id: u64) -> Uuid128 {
+    let seed = splitmix64(seq ^ (creator_id * 0x9e3779b97f4a7c15u64))
+    let h1 = splitmix64(fnv1a_64_mix(seed, name))
+    let h2 = splitmix64(fnv1a_64_mix(h1 + seq, name))
+    let hi = (h1 & 0xFFFF_FFFF_FFFF_0FFFu64) | 0x0000_0000_0000_4000u64
+    let lo = (h2 & 0x3FFF_FFFF_FFFF_FFFFu64) | 0x8000_0000_0000_0000u64
+    Uuid128 { hi, lo }
+}
+
+/// Generates a deterministic 16-byte session secret for pure/replayable testing.
+/// Note: a live UDP transport should substitute a CSPRNG secret at socket bind time.
+@overflow(wrap)
+pub fn derive_session_secret(player_uuid: Uuid128, actor_id: u64, tick: u64, reload_count: u64) -> Vec<u8> {
+    let s1 = splitmix64(player_uuid.hi ^ (actor_id * 0x9e3779b97f4a7c15u64) ^ tick)
+    let s2 = splitmix64(player_uuid.lo ^ (reload_count * 0xbf58476d1ce4e5b9u64) ^ s1)
+    let out = std.bytes.Bytes.with_capacity(SECRET_LEN)
+    out.push_u64_be(s1)
+    out.push_u64_be(s2)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Lightweight deterministic FNV-1a password digest stored in plugin KV state
+/// so raw group passwords are never persisted in plaintext.
+pub fn hash_password(password: str) -> str {
+    let h1 = splitmix64(fnv1a_64_mix(0xcbf29ce484222325u64, password))
+    let h2 = splitmix64(fnv1a_64_mix(0x84222325cbf29ce4u64 ^ h1, password))
+    let out = std.bytes.Bytes.with_capacity(38)
+    out.push_str("fnv64:")
+    push_hex_u64(h1, 16, mut out)
+    push_hex_u64(h2, 16, mut out)
+    out.into_str_lossy()
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for b in data {
+        out.push_byte(hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(hex_digit_lower((b & 0xFu8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Voice Group Type & Codec Enums
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum VoiceGroupType {
+    Normal
+    Open
+    Isolated
+}
+
+pub fn VoiceGroupType.to_i16(t: VoiceGroupType) -> i16 {
+    match t {
+        .Normal => 0i16,
+        .Open => 1i16,
+        .Isolated => 2i16,
+    }
+}
+
+pub fn VoiceGroupType.from_i16(v: i16) -> VoiceGroupType {
+    if v == 1i16 {
+        .Open
+    } else if v == 2i16 {
+        .Isolated
+    } else {
+        .Normal
+    }
+}
+
+pub fn VoiceGroupType.to_label(t: VoiceGroupType) -> str {
+    match t {
+        .Normal => "normal",
+        .Open => "open",
+        .Isolated => "isolated",
+    }
+}
+
+pub fn VoiceGroupType.from_label(s: str) -> Option<VoiceGroupType> {
+    if s == "normal" || s == "NORMAL" {
+        .Some(.Normal)
+    } else if s == "open" || s == "OPEN" {
+        .Some(.Open)
+    } else if s == "isolated" || s == "ISOLATED" {
+        .Some(.Isolated)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum VoiceCodec {
+    Voip
+    Audio
+    RestrictedLowdelay
+}
+
+pub fn VoiceCodec.to_u8(c: VoiceCodec) -> u8 {
+    match c {
+        .Voip => 0u8,
+        .Audio => 1u8,
+        .RestrictedLowdelay => 2u8,
+    }
+}
+
+pub fn VoiceCodec.from_u8(v: u8) -> VoiceCodec fails { VoiceError } {
+    if v == 0u8 {
+        .Voip
+    } else if v == 1u8 {
+        .Audio
+    } else if v == 2u8 {
+        .RestrictedLowdelay
+    } else {
+        fail .InvalidCodec
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-checked FriendlyByteBuf Reader / Writer
+// ---------------------------------------------------------------------------
+
+pub struct BufReader {
+    pub data: Vec<u8>,
+    pub pos: u64,
+}
+
+pub fn BufReader.new(data: [u8]) -> BufReader {
+    let owned: Vec<u8> = Vec.with_capacity(data.len())
+    if !data.is_empty() {
+        owned.push_bytes(data)
+    }
+    BufReader { data: owned, pos: 0 }
+}
+
+pub fn BufReader.remaining(r: BufReader) -> u64 {
+    if r.pos >= r.data.len() { 0 } else { r.data.len() - r.pos }
+}
+
+pub fn BufReader.read_u8(mut r: BufReader) -> u8 fails { VoiceError } {
+    if r.pos >= r.data.len() {
+        fail .UnexpectedEof
+    }
+    let b = r.data[r.pos]
+    r.pos += 1
+    b
+}
+
+pub fn BufReader.read_bool(mut r: BufReader) -> bool fails { VoiceError } {
+    r.read_u8()? != 0u8
+}
+
+pub fn BufReader.read_u16_be(mut r: BufReader) -> u16 fails { VoiceError } {
+    let b0 = r.read_u8()?.to_u16()
+    let b1 = r.read_u8()?.to_u16()
+    (b0 << 8) | b1
+}
+
+pub fn BufReader.read_i16_be(mut r: BufReader) -> i16 fails { VoiceError } {
+    let u = r.read_u16_be()?
+    if u >= 32768u16 {
+        (u.to_i32() - 65536i32).to_i16()
+    } else {
+        u.to_i16()
+    }
+}
+
+pub fn BufReader.read_u32_be(mut r: BufReader) -> u32 fails { VoiceError } {
+    let b0 = r.read_u8()?.to_u32()
+    let b1 = r.read_u8()?.to_u32()
+    let b2 = r.read_u8()?.to_u32()
+    let b3 = r.read_u8()?.to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+pub fn BufReader.read_i32_be(mut r: BufReader) -> i32 fails { VoiceError } {
+    r.read_u32_be()?.cast_signed()
+}
+
+pub fn BufReader.read_u64_be(mut r: BufReader) -> u64 fails { VoiceError } {
+    let hi = r.read_u32_be()?.to_u64()
+    let lo = r.read_u32_be()?.to_u64()
+    (hi << 32) | lo
+}
+
+pub fn BufReader.read_f64_be(mut r: BufReader) -> f64 fails { VoiceError } {
+    std.f64.from_bits(r.read_u64_be()?)
+}
+
+pub fn BufReader.read_fixed(mut r: BufReader, len: u64) -> Vec<u8> fails { VoiceError } {
+    if r.remaining() < len {
+        fail .UnexpectedEof
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(r.data[r.pos + i])
+    }
+    r.pos += len
+    out
+}
+
+pub fn BufReader.read_uuid(mut r: BufReader) -> Uuid128 fails { VoiceError } {
+    let hi = r.read_u64_be()?
+    let lo = r.read_u64_be()?
+    Uuid128 { hi, lo }
+}
+
+pub fn BufReader.read_varint(mut r: BufReader) -> i32 fails { VoiceError } {
+    loop (num_read: u32 = 0u32, acc: u32 = 0u32) {
+        let b = r.read_u8()?
+        let value = (b & 0x7Fu8).to_u32()
+        let next = acc | (value << (7u32 * num_read))
+        let count = num_read + 1u32
+        if (b & 0x80u8) == 0u8 {
+            return next.cast_signed()
+        }
+        if count >= 5u32 {
+            fail .VarIntTooLong
+        }
+        continue(count, next)
+    }
+}
+
+pub fn BufReader.read_utf(mut r: BufReader, max_chars: u64) -> str fails { VoiceError } {
+    let len_i = r.read_varint()?
+    if len_i < 0i32 {
+        fail .StringTooLong
+    }
+    let byte_len = len_i.cast_unsigned().to_u64()
+    if byte_len > max_chars * 4 || byte_len > r.remaining() {
+        fail .StringTooLong
+    }
+    let slice = r.data.view_of()[r.pos..(r.pos + byte_len)]
+    let s = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => { fail .InvalidUtf8 }
+    }
+    r.pos += byte_len
+    let chars: u64 = 0
+    for _c in s.chars() {
+        chars += 1
+        if chars > max_chars {
+            fail .StringTooLong
+        }
+    }
+    s
+}
+
+pub struct BufWriter {
+    pub buf: std.bytes.Bytes,
+}
+
+pub fn BufWriter.with_capacity(cap: u64) -> BufWriter {
+    BufWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn BufWriter.into_vec(move w: BufWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn BufWriter.write_u8(mut w: BufWriter, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn BufWriter.write_bool(mut w: BufWriter, v: bool) {
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn BufWriter.write_i16_be(mut w: BufWriter, v: i16) {
+    let u = (v.to_i32() & 0xFFFFi32).to_u16()
+    w.buf.push_u16_be(u)
+}
+
+pub fn BufWriter.write_i32_be(mut w: BufWriter, v: i32) {
+    w.buf.push_u32_be(v.cast_unsigned())
+}
+
+pub fn BufWriter.write_f64_be(mut w: BufWriter, v: f64) {
+    w.buf.push_u64_be(std.f64.to_bits(v))
+}
+
+pub fn BufWriter.write_raw(mut w: BufWriter, data: [u8]) {
+    if !data.is_empty() {
+        w.buf.push_bytes(data)
+    }
+}
+
+pub fn BufWriter.write_uuid(mut w: BufWriter, u: Uuid128) {
+    w.buf.push_u64_be(u.hi)
+    w.buf.push_u64_be(u.lo)
+}
+
+pub fn BufWriter.write_varint(mut w: BufWriter, v: i32) {
+    loop (u: u32 = v.cast_unsigned()) {
+        let low = (u & 0x7Fu32).to_u8()
+        let next = u >> 7
+        if next == 0u32 {
+            w.buf.push_byte(low)
+            break
+        }
+        w.buf.push_byte(low | 0x80u8)
+        continue(next)
+    }
+}
+
+pub fn BufWriter.write_utf(mut w: BufWriter, s: str) {
+    w.write_varint(s.len().to_u32().cast_signed())
+    if !s.is_empty() {
+        w.buf.push_str(s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire Packet Structures & Codecs
+// ---------------------------------------------------------------------------
+
+pub struct SecretPacket {
+    pub secret: Vec<u8>,
+    pub server_port: i32,
+    pub player_uuid: Uuid128,
+    pub codec: VoiceCodec,
+    pub mtu_size: i32,
+    pub voice_chat_distance: f64,
+    pub keep_alive: i32,
+    pub groups_enabled: bool,
+    pub voice_host: str,
+    pub allow_recording: bool,
+}
+
+@derive(Eq, Show)
+pub struct PlayerVoiceState {
+    pub disabled: bool,
+    pub disconnected: bool,
+    pub uuid: Uuid128,
+    pub name: str,
+    pub group: Option<Uuid128>,
+}
+
+@derive(Eq, Show)
+pub struct ClientVoiceGroup {
+    pub id: Uuid128,
+    pub name: str,
+    pub has_password: bool,
+    pub persistent: bool,
+    pub hidden: bool,
+    pub group_type: VoiceGroupType,
+}
+
+@derive(Copy, Eq, Show)
+pub struct UpdateStatePayload {
+    pub disabled: bool,
+    pub disconnected: bool,
+}
+
+@derive(Eq, Show)
+pub struct CreateGroupPayload {
+    pub name: str,
+    pub password: Option<str>,
+    pub group_type: VoiceGroupType,
+}
+
+@derive(Eq, Show)
+pub struct SetGroupPayload {
+    pub group_id: Uuid128,
+    pub password: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct JoinedGroupPayload {
+    pub group: Option<Uuid128>,
+    pub wrong_password: bool,
+}
+
+pub fn is_compat_version_supported(compat_version: i32) -> bool {
+    compat_version >= COMPAT_VERSION_MIN && compat_version <= COMPAT_VERSION
+}
+
+pub fn is_voicechat_channel(channel: str) -> bool {
+    channel.starts_with("voicechat:")
+}
+
+pub fn encode_request_secret(compat_version: i32) -> Vec<u8> {
+    let w = BufWriter.with_capacity(4)
+    w.write_i32_be(compat_version)
+    w.into_vec()
+}
+
+pub fn decode_request_secret(data: [u8]) -> i32 fails { VoiceError } {
+    let r = BufReader.new(data)
+    r.read_i32_be()?
+}
+
+pub fn encode_secret(pkt: SecretPacket) -> Vec<u8> fails { VoiceError } {
+    if pkt.secret.len() != SECRET_LEN {
+        fail .InvalidSecretLen
+    }
+    let w = BufWriter.with_capacity(96)
+    w.write_raw(pkt.secret.view_of())
+    w.write_i32_be(pkt.server_port)
+    w.write_uuid(pkt.player_uuid)
+    w.write_u8(pkt.codec.to_u8())
+    w.write_i32_be(pkt.mtu_size)
+    w.write_f64_be(pkt.voice_chat_distance)
+    w.write_i32_be(pkt.keep_alive)
+    w.write_bool(pkt.groups_enabled)
+    w.write_utf(pkt.voice_host)
+    w.write_bool(pkt.allow_recording)
+    w.into_vec()
+}
+
+pub fn decode_secret(data: [u8]) -> SecretPacket fails { VoiceError } {
+    let r = BufReader.new(data)
+    let secret = r.read_fixed(SECRET_LEN)?
+    let server_port = r.read_i32_be()?
+    let player_uuid = r.read_uuid()?
+    let codec = VoiceCodec.from_u8(r.read_u8()?)?
+    let mtu_size = r.read_i32_be()?
+    let voice_chat_distance = r.read_f64_be()?
+    let keep_alive = r.read_i32_be()?
+    let groups_enabled = r.read_bool()?
+    let voice_host = r.read_utf(MAX_STRING_LEN)?
+    let allow_recording = r.read_bool()?
+    SecretPacket {
+        secret,
+        server_port,
+        player_uuid,
+        codec,
+        mtu_size,
+        voice_chat_distance,
+        keep_alive,
+        groups_enabled,
+        voice_host,
+        allow_recording,
+    }
+}
+
+pub fn encode_update_state(upd: UpdateStatePayload) -> Vec<u8> {
+    let w = BufWriter.with_capacity(2)
+    w.write_bool(upd.disabled)
+    w.write_bool(upd.disconnected)
+    w.into_vec()
+}
+
+pub fn encode_update_state_v20(disabled: bool) -> Vec<u8> {
+    let w = BufWriter.with_capacity(1)
+    w.write_bool(disabled)
+    w.into_vec()
+}
+
+pub fn decode_update_state(data: [u8]) -> UpdateStatePayload fails { VoiceError } {
+    let r = BufReader.new(data)
+    let disabled = r.read_bool()?
+    let disconnected = if r.remaining() > 0 { r.read_bool()? } else { false }
+    UpdateStatePayload { disabled, disconnected }
+}
+
+priv fn write_player_state(st: PlayerVoiceState, mut w: BufWriter) {
+    w.write_bool(st.disabled)
+    w.write_bool(st.disconnected)
+    w.write_uuid(st.uuid)
+    w.write_utf(st.name)
+    match st.group {
+        .Some(gid) => {
+            w.write_bool(true)
+            w.write_uuid(gid)
+        },
+        .None => w.write_bool(false),
+    }
+}
+
+priv fn read_player_state(mut r: BufReader) -> PlayerVoiceState fails { VoiceError } {
+    let disabled = r.read_bool()?
+    let disconnected = r.read_bool()?
+    let uuid = r.read_uuid()?
+    let name = r.read_utf(MAX_STRING_LEN)?
+    let has_group = r.read_bool()?
+    let group: Option<Uuid128> = if has_group { .Some(r.read_uuid()?) } else { .None }
+    PlayerVoiceState { disabled, disconnected, uuid, name, group }
+}
+
+pub fn encode_player_state(st: PlayerVoiceState) -> Vec<u8> {
+    let w = BufWriter.with_capacity(64)
+    write_player_state(st, mut w)
+    w.into_vec()
+}
+
+pub fn decode_player_state(data: [u8]) -> PlayerVoiceState fails { VoiceError } {
+    let r = BufReader.new(data)
+    read_player_state(mut r)?
+}
+
+pub fn encode_player_states(states: [PlayerVoiceState]) -> Vec<u8> {
+    let w = BufWriter.with_capacity(16 + states.len() * 48)
+    w.write_i32_be(states.len().to_u32().cast_signed())
+    for st in states {
+        write_player_state(st, mut w)
+    }
+    w.into_vec()
+}
+
+pub fn decode_player_states(data: [u8]) -> Vec<PlayerVoiceState> fails { VoiceError } {
+    let r = BufReader.new(data)
+    let count = r.read_i32_be()?
+    if count < 0i32 || count > MAX_PLAYER_STATES {
+        fail .InvalidCount
+    }
+    let out: Vec<PlayerVoiceState> = []
+    let total = count.cast_unsigned().to_u64()
+    for _i in 0..total {
+        out.push(read_player_state(mut r)?)
+    }
+    out
+}
+
+pub fn encode_remove_state(uuid: Uuid128) -> Vec<u8> {
+    let w = BufWriter.with_capacity(16)
+    w.write_uuid(uuid)
+    w.into_vec()
+}
+
+pub fn decode_remove_state(data: [u8]) -> Uuid128 fails { VoiceError } {
+    let r = BufReader.new(data)
+    r.read_uuid()?
+}
+
+pub fn encode_create_group(name: str, password: Option<str>, group_type: VoiceGroupType) -> Vec<u8> {
+    let w = BufWriter.with_capacity(64)
+    w.write_utf(name)
+    match password {
+        .Some(pw) => {
+            w.write_bool(true)
+            w.write_utf(pw)
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_i16_be(group_type.to_i16())
+    w.into_vec()
+}
+
+pub fn decode_create_group(data: [u8]) -> CreateGroupPayload fails { VoiceError } {
+    let r = BufReader.new(data)
+    let name = r.read_utf(MAX_GROUP_NAME_WIRE_LEN)?
+    let has_pw = r.read_bool()?
+    let password: Option<str> = if has_pw { .Some(r.read_utf(MAX_PASSWORD_LEN)?) } else { .None }
+    let group_type = VoiceGroupType.from_i16(r.read_i16_be()?)
+    CreateGroupPayload { name, password, group_type }
+}
+
+pub fn encode_set_group(group_id: Uuid128, password: Option<str>) -> Vec<u8> {
+    let w = BufWriter.with_capacity(48)
+    w.write_uuid(group_id)
+    match password {
+        .Some(pw) => {
+            w.write_bool(true)
+            w.write_utf(pw)
+        },
+        .None => w.write_bool(false),
+    }
+    w.into_vec()
+}
+
+pub fn decode_set_group(data: [u8]) -> SetGroupPayload fails { VoiceError } {
+    let r = BufReader.new(data)
+    let group_id = r.read_uuid()?
+    let has_pw = r.read_bool()?
+    let password: Option<str> = if has_pw { .Some(r.read_utf(MAX_PASSWORD_LEN)?) } else { .None }
+    SetGroupPayload { group_id, password }
+}
+
+pub fn encode_leave_group() -> Vec<u8> {
+    []
+}
+
+pub fn encode_add_group(g: ClientVoiceGroup) -> Vec<u8> {
+    let w = BufWriter.with_capacity(64)
+    w.write_uuid(g.id)
+    w.write_utf(g.name)
+    w.write_bool(g.has_password)
+    w.write_bool(g.persistent)
+    w.write_bool(g.hidden)
+    w.write_i16_be(g.group_type.to_i16())
+    w.into_vec()
+}
+
+pub fn decode_add_group(data: [u8]) -> ClientVoiceGroup fails { VoiceError } {
+    let r = BufReader.new(data)
+    let id = r.read_uuid()?
+    let name = r.read_utf(MAX_GROUP_NAME_WIRE_LEN)?
+    let has_password = r.read_bool()?
+    let persistent = r.read_bool()?
+    let hidden = r.read_bool()?
+    let group_type = VoiceGroupType.from_i16(r.read_i16_be()?)
+    ClientVoiceGroup { id, name, has_password, persistent, hidden, group_type }
+}
+
+pub fn encode_remove_group(group_id: Uuid128) -> Vec<u8> {
+    let w = BufWriter.with_capacity(16)
+    w.write_uuid(group_id)
+    w.into_vec()
+}
+
+pub fn decode_remove_group(data: [u8]) -> Uuid128 fails { VoiceError } {
+    let r = BufReader.new(data)
+    r.read_uuid()?
+}
+
+pub fn encode_joined_group(group: Option<Uuid128>, wrong_password: bool) -> Vec<u8> {
+    let w = BufWriter.with_capacity(20)
+    match group {
+        .Some(gid) => {
+            w.write_bool(true)
+            w.write_uuid(gid)
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_bool(wrong_password)
+    w.into_vec()
+}
+
+pub fn decode_joined_group(data: [u8]) -> JoinedGroupPayload fails { VoiceError } {
+    let r = BufReader.new(data)
+    let has_group = r.read_bool()?
+    let group: Option<Uuid128> = if has_group { .Some(r.read_uuid()?) } else { .None }
+    let wrong_password = r.read_bool()?
+    JoinedGroupPayload { group, wrong_password }
+}

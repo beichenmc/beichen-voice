@@ -1,0 +1,511 @@
+/// Live hot-reloadable Simple Voice Chat (compat v20) session & routing plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Handles control-plane `voicechat:*` plugin messages, proximity/group recipient
+/// routing, `/voicechat` commands, and reload-safe state persisted in `ctx.kv`/`ctx.lists`.
+namespace xb_voice
+
+pub const PLUGIN_VERSION_LABEL: str = "1.0.0-alpha.1"
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn broadcast_plugin_msg(
+    mut ctx: xb_api.HotPluginContext,
+    channel: str,
+    payload: [u8],
+    exclude_id: Option<u64>,
+) {
+    let states = all_player_states(ctx)
+    for st in states {
+        if exclude_id is .Some(ex) && st.player_id == ex {
+            continue
+        }
+        ctx.emit_send_plugin_message(st.player_id, channel, payload)
+    }
+}
+
+priv fn ensure_actor_state(mut ctx: xb_api.HotPluginContext) -> StoredPlayerState {
+    if load_player_state(ctx, ctx.actor_id) is .Some(existing) {
+        let updated = StoredPlayerState {
+            player_id: existing.player_id,
+            uuid: if ctx.actor_uuid.is_empty() {
+                existing.uuid
+            } else {
+                Uuid128.from_str_or_derive(ctx.actor_uuid)
+            },
+            name: if ctx.actor_name.is_empty() {
+                existing.name
+            } else {
+                xb_api.own_str(ctx.actor_name)
+            },
+            disabled: existing.disabled,
+            disconnected: existing.disconnected,
+            group_id: existing.group_id,
+            pos: xb_math.Vec3.new(ctx.pos_x, ctx.pos_y, ctx.pos_z),
+        }
+        save_player_state(mut ctx, updated)
+        return updated
+    }
+    let uuid_src = if ctx.actor_uuid.is_empty() { ctx.actor_name } else { ctx.actor_uuid }
+    let created = StoredPlayerState {
+        player_id: ctx.actor_id,
+        uuid: Uuid128.from_str_or_derive(uuid_src),
+        name: xb_api.own_str(ctx.actor_name),
+        disabled: false,
+        disconnected: false,
+        group_id: .None,
+        pos: xb_math.Vec3.new(ctx.pos_x, ctx.pos_y, ctx.pos_z),
+    }
+    save_player_state(mut ctx, created)
+    created
+}
+
+priv fn remove_and_broadcast_empty_groups(mut ctx: xb_api.HotPluginContext) {
+    let removed = cleanup_empty_non_persistent_groups(mut ctx)
+    for gid in removed {
+        let payload = encode_remove_group(gid)
+        broadcast_plugin_msg(mut ctx, CH_REMOVE_GROUP, payload.view_of(), .None)
+    }
+}
+
+priv fn assign_player_to_group(
+    mut ctx: xb_api.HotPluginContext,
+    st: StoredPlayerState,
+    new_group: Option<Uuid128>,
+) -> StoredPlayerState {
+    let updated = StoredPlayerState {
+        player_id: st.player_id,
+        uuid: st.uuid,
+        name: st.name.clone(),
+        disabled: st.disabled,
+        disconnected: st.disconnected,
+        group_id: new_group,
+        pos: st.pos,
+    }
+    save_player_state(mut ctx, updated)
+    let joined_bytes = encode_joined_group(new_group, false)
+    ctx.emit_send_plugin_message(updated.player_id, CH_JOINED_GROUP, joined_bytes.view_of())
+    let state_bytes = encode_player_state(updated.to_wire())
+    broadcast_plugin_msg(mut ctx, CH_STATE, state_bytes.view_of(), .None)
+    remove_and_broadcast_empty_groups(mut ctx)
+    updated
+}
+
+priv fn handle_request_secret(mut ctx: xb_api.HotPluginContext) {
+    let compat_ver = match try { decode_request_secret(ctx.payload.view_of())? } {
+        .Ok(v) => v,
+        .Err(err) => {
+            ctx.emit_message(ctx.actor_id, "[VoiceChat] Invalid handshake payload (${err}).")
+            return
+        },
+    }
+    if !is_compat_version_supported(compat_ver) {
+        ctx.emit_message(
+            ctx.actor_id,
+            "[VoiceChat] Incompatible protocol version (got ${compat_ver}, requires ${COMPAT_VERSION_MIN}-${COMPAT_VERSION}).",
+        )
+        return
+    }
+
+    let prev = load_player_state(ctx, ctx.actor_id)
+    let preserved_group: Option<Uuid128> = match prev {
+        .Some(p) => {
+            match p.group_id {
+                .Some(gid) => if load_group(ctx, gid).is_some() { .Some(gid) } else { .None },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+
+    let uuid_src = if ctx.actor_uuid.is_empty() { ctx.actor_name } else { ctx.actor_uuid }
+    let player_uuid = Uuid128.from_str_or_derive(uuid_src)
+    let st = StoredPlayerState {
+        player_id: ctx.actor_id,
+        uuid: player_uuid,
+        name: xb_api.own_str(ctx.actor_name),
+        disabled: false,
+        disconnected: false,
+        group_id: preserved_group,
+        pos: xb_math.Vec3.new(ctx.pos_x, ctx.pos_y, ctx.pos_z),
+    }
+    save_player_state(mut ctx, st)
+
+    let secret = derive_session_secret(player_uuid, ctx.actor_id, ctx.tick, ctx.reload_count)
+    let secret_pkt = SecretPacket {
+        secret,
+        server_port: DEFAULT_UDP_PORT,
+        player_uuid,
+        codec: .Voip,
+        mtu_size: DEFAULT_MTU_SIZE,
+        voice_chat_distance: DEFAULT_VOICE_DISTANCE,
+        keep_alive: DEFAULT_KEEP_ALIVE_MS,
+        groups_enabled: DEFAULT_GROUPS_ENABLED,
+        voice_host: DEFAULT_VOICE_HOST,
+        allow_recording: DEFAULT_ALLOW_RECORDING,
+    }
+    let secret_bytes = match try { encode_secret(secret_pkt)? } {
+        .Ok(b) => b,
+        .Err(err) => {
+            ctx.emit_message(ctx.actor_id, "[VoiceChat] Failed to encode secret packet (${err}).")
+            return
+        },
+    }
+    ctx.emit_send_plugin_message(ctx.actor_id, CH_SECRET, secret_bytes.view_of())
+
+    // Send full player state snapshot to the connecting client.
+    let all_states = all_player_states(ctx)
+    let wire_states: Vec<PlayerVoiceState> = []
+    for s in all_states {
+        wire_states.push(s.to_wire())
+    }
+    let states_bytes = encode_player_states(wire_states.view_of())
+    ctx.emit_send_plugin_message(ctx.actor_id, CH_STATES, states_bytes.view_of())
+
+    // Send active non-hidden groups to the connecting client.
+    let groups = all_groups(ctx)
+    for g in groups {
+        if !g.hidden {
+            let add_bytes = encode_add_group(g.to_client())
+            ctx.emit_send_plugin_message(ctx.actor_id, CH_ADD_GROUP, add_bytes.view_of())
+        }
+    }
+
+    if preserved_group is .Some(gid) {
+        let joined = encode_joined_group(.Some(gid), false)
+        ctx.emit_send_plugin_message(ctx.actor_id, CH_JOINED_GROUP, joined.view_of())
+    }
+
+    // Notify other voice-connected players of this player's state.
+    let my_state = encode_player_state(st.to_wire())
+    broadcast_plugin_msg(mut ctx, CH_STATE, my_state.view_of(), .Some(ctx.actor_id))
+}
+
+priv fn handle_update_state(mut ctx: xb_api.HotPluginContext) {
+    let .Ok(upd) = try { decode_update_state(ctx.payload.view_of())? } else {
+        return
+    }
+    let .Some(existing) = load_player_state(ctx, ctx.actor_id) else {
+        return
+    }
+    let updated = StoredPlayerState {
+        player_id: existing.player_id,
+        uuid: existing.uuid,
+        name: existing.name.clone(),
+        disabled: upd.disabled,
+        disconnected: upd.disconnected,
+        group_id: existing.group_id,
+        pos: existing.pos,
+    }
+    save_player_state(mut ctx, updated)
+    let payload = encode_player_state(updated.to_wire())
+    broadcast_plugin_msg(mut ctx, CH_STATE, payload.view_of(), .None)
+}
+
+priv fn handle_create_group(mut ctx: xb_api.HotPluginContext) {
+    let .Ok(req) = try { decode_create_group(ctx.payload.view_of())? } else {
+        return
+    }
+    let .Some(group) = create_voice_group(
+        mut ctx,
+        req.name,
+        req.password,
+        req.group_type,
+        VoiceGroupFlags { persistent: false, hidden: false },
+        ctx.actor_id,
+    ) else {
+        ctx.emit_message(ctx.actor_id, "[VoiceChat] Group name cannot be empty.")
+        return
+    }
+    let st = ensure_actor_state(mut ctx)
+    if !group.hidden {
+        let add_bytes = encode_add_group(group.to_client())
+        broadcast_plugin_msg(mut ctx, CH_ADD_GROUP, add_bytes.view_of(), .None)
+    }
+    let _ = assign_player_to_group(mut ctx, st, .Some(group.id))
+}
+
+priv fn handle_set_group(mut ctx: xb_api.HotPluginContext) {
+    let .Ok(req) = try { decode_set_group(ctx.payload.view_of())? } else {
+        return
+    }
+    let .Some(group) = load_group(ctx, req.group_id) else {
+        let joined = encode_joined_group(.None, false)
+        ctx.emit_send_plugin_message(ctx.actor_id, CH_JOINED_GROUP, joined.view_of())
+        return
+    }
+    if !verify_group_password(group, req.password) {
+        let joined = encode_joined_group(.None, true)
+        ctx.emit_send_plugin_message(ctx.actor_id, CH_JOINED_GROUP, joined.view_of())
+        return
+    }
+    let st = ensure_actor_state(mut ctx)
+    let _ = assign_player_to_group(mut ctx, st, .Some(group.id))
+}
+
+priv fn handle_leave_group(mut ctx: xb_api.HotPluginContext) {
+    let .Some(existing) = load_player_state(ctx, ctx.actor_id) else {
+        return
+    }
+    let _ = assign_player_to_group(mut ctx, existing, .None)
+}
+
+priv fn handle_plugin_message(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if !is_voicechat_channel(ctx.channel) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.channel == CH_REQUEST_SECRET {
+        handle_request_secret(mut ctx)
+    } else if ctx.channel == CH_UPDATE_STATE {
+        handle_update_state(mut ctx)
+    } else if ctx.channel == CH_CREATE_GROUP {
+        handle_create_group(mut ctx)
+    } else if ctx.channel == CH_SET_GROUP {
+        handle_set_group(mut ctx)
+    } else if ctx.channel == CH_LEAVE_GROUP {
+        handle_leave_group(mut ctx)
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_player_quit(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if remove_player_state(mut ctx, ctx.actor_id) is .Some(prev) {
+        let rem_bytes = encode_remove_state(prev.uuid)
+        broadcast_plugin_msg(mut ctx, CH_REMOVE_STATE, rem_bytes.view_of(), .None)
+        remove_and_broadcast_empty_groups(mut ctx)
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn reply_and_cancel(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.reply_text = xb_api.own_str(msg)
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.emit_message(ctx.actor_id, msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let trimmed = ctx.text_arg.trim()
+    let raw = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if raw != "voicechat" && !raw.starts_with("voicechat ") {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let rest = if raw.len() > 9 { raw[9..raw.len()].trim() } else { "" }
+
+    if rest.is_empty() || rest == "help" {
+        return reply_and_cancel(
+            mut ctx,
+            "[VoiceChat] Commands: /voicechat help | status | test <player> | list | create <name> [normal|open|isolated] | leave",
+        )
+    }
+
+    if rest == "status" {
+        let players = all_player_states(ctx)
+        let groups = all_groups(ctx)
+        let self_status = match load_player_state(ctx, ctx.actor_id) {
+            .Some(st) => {
+                let grp_label = match st.group_id {
+                    .Some(gid) => {
+                        match load_group(ctx, gid) {
+                            .Some(g) => g.name,
+                            .None => "none",
+                        }
+                    },
+                    .None => "none",
+                }
+                let state_label = if st.disconnected {
+                    "disconnected"
+                } else if st.disabled {
+                    "disabled"
+                } else {
+                    "active"
+                }
+                "you=${state_label}, group=${grp_label}"
+            },
+            .None => "you=not-connected",
+        }
+        return reply_and_cancel(
+            mut ctx,
+            "[VoiceChat v${PLUGIN_VERSION_LABEL}] compat=${COMPAT_VERSION} port=${DEFAULT_UDP_PORT} dist=${DEFAULT_VOICE_DISTANCE} players=${players.len()} groups=${groups.len()} (${self_status})",
+        )
+    }
+
+    if rest == "leave" {
+        let .Some(existing) = load_player_state(ctx, ctx.actor_id) else {
+            return reply_and_cancel(mut ctx, "[VoiceChat] You are not connected to voice chat.")
+        }
+        if existing.group_id.is_none() {
+            return reply_and_cancel(mut ctx, "[VoiceChat] You are not in a voice group.")
+        }
+        let _ = assign_player_to_group(mut ctx, existing, .None)
+        return reply_and_cancel(mut ctx, "[VoiceChat] Left voice group.")
+    }
+
+    if rest == "list" {
+        let groups = all_groups(ctx)
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("[VoiceChat] Groups:")
+        let shown: u64 = 0
+        for g in groups {
+            if g.hidden {
+                continue
+            }
+            let members = group_member_count(ctx, g.id)
+            let lock_tag = if g.password_hash.is_some() { ", locked" } else { "" }
+            let persist_tag = if g.persistent { ", persistent" } else { "" }
+            out.push_str(" ${g.name}(${g.group_type.to_label()}, ${members}${lock_tag}${persist_tag})")
+            shown += 1
+        }
+        if shown == 0 {
+            return reply_and_cancel(mut ctx, "[VoiceChat] No active voice groups.")
+        }
+        return reply_and_cancel(mut ctx, out.into_str_lossy())
+    }
+
+    if rest.starts_with("create ") {
+        let args_str = rest[7..rest.len()].trim()
+        let parts = args_str.split(" ")
+        let name = if parts.len() > 0 { parts[0].trim() } else { "" }
+        if name.is_empty() {
+            return reply_and_cancel(mut ctx, "[VoiceChat] Usage: /voicechat create <name> [normal|open|isolated]")
+        }
+        let gtype: VoiceGroupType = if parts.len() > 1 {
+            let .Some(parsed) = VoiceGroupType.from_label(parts[1].trim()) else {
+                return reply_and_cancel(mut ctx, "[VoiceChat] Unknown group type. Use normal, open, or isolated.")
+            }
+            parsed
+        } else {
+            .Normal
+        }
+        let .Some(group) = create_voice_group(
+            mut ctx,
+            name,
+            .None,
+            gtype,
+            VoiceGroupFlags { persistent: false, hidden: false },
+            ctx.actor_id,
+        ) else {
+            return reply_and_cancel(mut ctx, "[VoiceChat] Group name cannot be empty.")
+        }
+        let st = ensure_actor_state(mut ctx)
+        let add_bytes = encode_add_group(group.to_client())
+        broadcast_plugin_msg(mut ctx, CH_ADD_GROUP, add_bytes.view_of(), .None)
+        let _ = assign_player_to_group(mut ctx, st, .Some(group.id))
+        return reply_and_cancel(
+            mut ctx,
+            "[VoiceChat] Created group '${group.name}' (${group.group_type.to_label()}).",
+        )
+    }
+
+    if rest.starts_with("test ") {
+        let target_name = rest[5..rest.len()].trim()
+        if target_name.is_empty() {
+            return reply_and_cancel(mut ctx, "[VoiceChat] Usage: /voicechat test <player>")
+        }
+        let .Some(speaker) = load_player_state(ctx, ctx.actor_id) else {
+            return reply_and_cancel(mut ctx, "[VoiceChat] You are not connected to voice chat.")
+        }
+        let .Some(target) = find_player_by_name(ctx, target_name) else {
+            return reply_and_cancel(mut ctx, "[VoiceChat] Player '${target_name}' is not connected to voice chat.")
+        }
+        let sp_group: Option<VoiceGroup> = match speaker.group_id {
+            .Some(gid) => load_group(ctx, gid),
+            .None => .None,
+        }
+        let tgt_type: Option<VoiceGroupType> = match target.group_id {
+            .Some(gid) => {
+                match load_group(ctx, gid) {
+                    .Some(g) => .Some(g.group_type),
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
+        let snap = ListenerSnapshot {
+            player_id: target.player_id,
+            pos: target.pos,
+            group_id: target.group_id,
+            disabled: target.disabled,
+            disconnected: target.disconnected,
+        }
+        let dist = xb_math.Vec3.length(xb_math.Vec3.sub(speaker.pos, target.pos))
+        let hear_normal = can_hear_voice(speaker.player_id, speaker.pos, false, sp_group, snap, tgt_type)
+        let hear_whisper = can_hear_voice(speaker.player_id, speaker.pos, true, sp_group, snap, tgt_type)
+        return reply_and_cancel(
+            mut ctx,
+            "[VoiceChat] Test ${target.name}: dist=${dist} normal=${hear_normal} whisper=${hear_whisper}",
+        )
+    }
+
+    reply_and_cancel(
+        mut ctx,
+        "[VoiceChat] Unknown subcommand. Try /voicechat help",
+    )
+}
+
+/// Pure, deterministic event handler shared by `on_event` and unit/fuzz tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION_LABEL))
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_MOVE {
+        if has_player_state(ctx, ctx.actor_id) {
+            if load_player_state(ctx, ctx.actor_id) is .Some(st) {
+                let updated = StoredPlayerState {
+                    player_id: st.player_id,
+                    uuid: st.uuid,
+                    name: st.name.clone(),
+                    disabled: st.disabled,
+                    disconnected: st.disconnected,
+                    group_id: st.group_id,
+                    pos: xb_math.Vec3.new(ctx.pos_x, ctx.pos_y, ctx.pos_z),
+                }
+                save_player_state(mut ctx, updated)
+            }
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLUGIN_MESSAGE {
+        return handle_plugin_message(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        return handle_player_quit(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

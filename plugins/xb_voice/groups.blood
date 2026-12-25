@@ -1,0 +1,460 @@
+/// Proximity routing, voice group management, and reload-safe KV/list persistence.
+///
+/// All strings stored into `HotPluginContext.kv` / `HotPluginContext.lists` are
+/// heap-copied through `xb_api.own_str(...)` so live `/xreload` swaps remain safe
+/// across `dlclose`.
+namespace xb_voice
+
+pub const KEY_PLAYERS_LIST: str = "voice:players"
+pub const KEY_GROUPS_LIST: str = "voice:groups"
+pub const KEY_GROUP_SEQ: str = "voice:group_seq"
+pub const KEY_VERSION: str = "voice:version"
+
+/// Server-side voice group record (password stored only as hash).
+pub struct VoiceGroup {
+    pub id: Uuid128,
+    pub name: str,
+    pub password_hash: Option<str>,
+    pub persistent: bool,
+    pub hidden: bool,
+    pub group_type: VoiceGroupType,
+}
+
+pub fn VoiceGroup.to_client(g: VoiceGroup) -> ClientVoiceGroup {
+    ClientVoiceGroup {
+        id: g.id,
+        name: g.name.clone(),
+        has_password: g.password_hash.is_some(),
+        persistent: g.persistent,
+        hidden: g.hidden,
+        group_type: g.group_type,
+    }
+}
+
+/// Visibility and lifecycle flags for a voice group.
+@derive(Copy, Eq, Show)
+pub struct VoiceGroupFlags {
+    pub persistent: bool,
+    pub hidden: bool,
+}
+
+/// Snapshot of a potential listener used by proximity & group recipient routing.
+@derive(Copy)
+pub struct ListenerSnapshot {
+    pub player_id: u64,
+    pub pos: xb_math.Vec3,
+    pub group_id: Option<Uuid128>,
+    pub disabled: bool,
+    pub disconnected: bool,
+}
+
+/// Stored per-player voice session state persisted in `ctx.kv`.
+pub struct StoredPlayerState {
+    pub player_id: u64,
+    pub uuid: Uuid128,
+    pub name: str,
+    pub disabled: bool,
+    pub disconnected: bool,
+    pub group_id: Option<Uuid128>,
+    pub pos: xb_math.Vec3,
+}
+
+pub fn StoredPlayerState.to_wire(s: StoredPlayerState) -> PlayerVoiceState {
+    PlayerVoiceState {
+        disabled: s.disabled,
+        disconnected: s.disconnected,
+        uuid: s.uuid,
+        name: s.name.clone(),
+        group: s.group_id,
+    }
+}
+
+/// Computes whether `listener` can hear `speaker` under proximity & group routing rules:
+/// - Same group: always audible regardless of distance or group type.
+/// - `Isolated`: hears and is heard ONLY by members of the same group.
+/// - `Normal`: hears same group + nearby players not in another `Normal` group.
+/// - `Open`: hears same group + nearby players regardless of group (except `Isolated`).
+/// - Distance threshold: `48.0` blocks normal, `24.0` blocks whispering.
+pub fn can_hear_voice(
+    speaker_id: u64,
+    speaker_pos: xb_math.Vec3,
+    whisper: bool,
+    speaker_group: Option<VoiceGroup>,
+    listener: ListenerSnapshot,
+    listener_group_type: Option<VoiceGroupType>,
+) -> bool {
+    if listener.player_id == speaker_id || listener.disabled || listener.disconnected {
+        return false
+    }
+
+    let sp_gid: Option<Uuid128> = match speaker_group {
+        .Some(g) => .Some(g.id),
+        .None => .None,
+    }
+    let sp_type: Option<VoiceGroupType> = match speaker_group {
+        .Some(g) => .Some(g.group_type),
+        .None => .None,
+    }
+
+    // Same group always hears regardless of distance or group type.
+    if sp_gid is .Some(sg) && listener.group_id is .Some(lg) && sg == lg {
+        return true
+    }
+
+    // Isolated groups never leak audio out or accept proximity audio in.
+    if sp_type is .Some(st) && st == .Isolated {
+        return false
+    }
+    if listener_group_type is .Some(lt) && lt == .Isolated {
+        return false
+    }
+
+    let max_dist = if whisper { DEFAULT_WHISPER_DISTANCE } else { DEFAULT_VOICE_DISTANCE }
+    let dist_sq = xb_math.Vec3.dist_sq(speaker_pos, listener.pos)
+    if dist_sq > max_dist * max_dist {
+        return false
+    }
+
+    // Open and ungrouped listeners hear all non-isolated proximity speakers.
+    if listener_group_type is .None || (listener_group_type is .Some(lt2) && lt2 == .Open) {
+        return true
+    }
+
+    // Normal listener hears ungrouped and Open proximity speakers, not other Normal groups.
+    !(sp_type is .Some(st2) && st2 == .Normal)
+}
+
+/// Computes the list of listener player IDs that should receive a speaker's audio packet.
+pub fn compute_voice_recipients(
+    speaker_id: u64,
+    speaker_pos: xb_math.Vec3,
+    whisper: bool,
+    speaker_group: Option<VoiceGroup>,
+    listeners: [ListenerSnapshot],
+    groups: Map<str, VoiceGroup>,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in listeners {
+        let l_type: Option<VoiceGroupType> = match l.group_id {
+            .Some(gid) => {
+                match groups.get_view(gid.to_dashed_str()) {
+                    .Some(g) => .Some(g.group_type),
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
+        if can_hear_voice(speaker_id, speaker_pos, whisper, speaker_group, l, l_type) {
+            out.push(l.player_id)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Reload-safe KV / List Persistence Helpers
+// ---------------------------------------------------------------------------
+
+priv fn p_key(id_str: str, field: str) -> str {
+    xb_api.own_str("voice:p:${id_str}:${field}")
+}
+
+priv fn g_key(gid_str: str, field: str) -> str {
+    xb_api.own_str("voice:g:${gid_str}:${field}")
+}
+
+priv fn bool_to_str(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+priv fn str_to_bool(s: str) -> bool {
+    s == "1" || s == "true"
+}
+
+priv fn format_pos(pos: xb_math.Vec3) -> str {
+    xb_api.own_str("${pos.x},${pos.y},${pos.z}")
+}
+
+priv fn parse_pos(s: str) -> xb_math.Vec3 {
+    let parts = s.split(",")
+    if parts.len() != 3 {
+        return xb_math.Vec3.ZERO
+    }
+    let x = std.num.parse_f64(parts[0]) catch { std.Malformed { .. } => 0.0 }
+    let y = std.num.parse_f64(parts[1]) catch { std.Malformed { .. } => 0.0 }
+    let z = std.num.parse_f64(parts[2]) catch { std.Malformed { .. } => 0.0 }
+    xb_math.Vec3.new(x, y, z)
+}
+
+priv fn ensure_list_item(mut ctx: xb_api.HotPluginContext, list_key: str, item: str) {
+    let existing = ctx.lists.get_cloned(list_key) ?? []
+    for e in existing {
+        if e == item {
+            return
+        }
+    }
+    existing.push(xb_api.own_str(item))
+    ctx.lists.insert(xb_api.own_str(list_key), existing)
+}
+
+priv fn remove_list_item(mut ctx: xb_api.HotPluginContext, list_key: str, item: str) {
+    let .Some(existing) = ctx.lists.get_cloned(list_key) else {
+        return
+    }
+    let kept: Vec<str> = []
+    for e in existing {
+        if e != item {
+            kept.push(xb_api.own_str(e))
+        }
+    }
+    ctx.lists.insert(xb_api.own_str(list_key), kept)
+}
+
+pub fn save_player_state(mut ctx: xb_api.HotPluginContext, st: StoredPlayerState) {
+    let id_str = std.text.show(st.player_id)
+    ensure_list_item(mut ctx, KEY_PLAYERS_LIST, id_str)
+    ctx.kv.insert(p_key(id_str, "name"), xb_api.own_str(st.name))
+    ctx.kv.insert(p_key(id_str, "uuid"), xb_api.own_str(st.uuid.to_dashed_str()))
+    ctx.kv.insert(p_key(id_str, "disabled"), xb_api.own_str(bool_to_str(st.disabled)))
+    ctx.kv.insert(p_key(id_str, "disconnected"), xb_api.own_str(bool_to_str(st.disconnected)))
+    let grp_val = match st.group_id {
+        .Some(gid) => gid.to_dashed_str(),
+        .None => "",
+    }
+    ctx.kv.insert(p_key(id_str, "group"), xb_api.own_str(grp_val))
+    ctx.kv.insert(p_key(id_str, "pos"), format_pos(st.pos))
+}
+
+pub fn has_player_state(ctx: xb_api.HotPluginContext, player_id: u64) -> bool {
+    let id_str = std.text.show(player_id)
+    ctx.kv.contains(p_key(id_str, "uuid"))
+}
+
+pub fn load_player_state(ctx: xb_api.HotPluginContext, player_id: u64) -> Option<StoredPlayerState> {
+    let id_str = std.text.show(player_id)
+    let .Some(uuid_str) = ctx.kv.lookup(p_key(id_str, "uuid")) else {
+        return .None
+    }
+    let uuid = Uuid128.from_str_or_derive(uuid_str)
+    let name = ctx.kv.lookup(p_key(id_str, "name")) ?? ""
+    let disabled = str_to_bool(ctx.kv.lookup(p_key(id_str, "disabled")) ?? "0")
+    let disconnected = str_to_bool(ctx.kv.lookup(p_key(id_str, "disconnected")) ?? "0")
+    let grp_str = ctx.kv.lookup(p_key(id_str, "group")) ?? ""
+    let group_id: Option<Uuid128> = if grp_str.is_empty() {
+        .None
+    } else {
+        Uuid128.parse(grp_str)
+    }
+    let pos = parse_pos(ctx.kv.lookup(p_key(id_str, "pos")) ?? "0,0,0")
+    .Some(StoredPlayerState { player_id, uuid, name, disabled, disconnected, group_id, pos })
+}
+
+pub fn remove_player_state(mut ctx: xb_api.HotPluginContext, player_id: u64) -> Option<StoredPlayerState> {
+    let prev = load_player_state(ctx, player_id)
+    let id_str = std.text.show(player_id)
+    remove_list_item(mut ctx, KEY_PLAYERS_LIST, id_str)
+    let _ = ctx.kv.remove(p_key(id_str, "name"))
+    let _ = ctx.kv.remove(p_key(id_str, "uuid"))
+    let _ = ctx.kv.remove(p_key(id_str, "disabled"))
+    let _ = ctx.kv.remove(p_key(id_str, "disconnected"))
+    let _ = ctx.kv.remove(p_key(id_str, "group"))
+    let _ = ctx.kv.remove(p_key(id_str, "pos"))
+    prev
+}
+
+pub fn all_player_states(ctx: xb_api.HotPluginContext) -> Vec<StoredPlayerState> {
+    let out: Vec<StoredPlayerState> = []
+    let .Some(ids) = ctx.lists.get_cloned(KEY_PLAYERS_LIST) else {
+        return out
+    }
+    for id_str in ids {
+        let pid = std.num.parse_u64(id_str) catch {
+            std.Malformed { .. } => { continue },
+            std.Overflow { .. } => { continue },
+        }
+        if load_player_state(ctx, pid) is .Some(st) {
+            out.push(st)
+        }
+    }
+    out
+}
+
+pub fn find_player_by_name(ctx: xb_api.HotPluginContext, name: str) -> Option<StoredPlayerState> {
+    let states = all_player_states(ctx)
+    for st in states {
+        if st.name == name {
+            return .Some(st.clone())
+        }
+    }
+    .None
+}
+
+pub fn save_group(mut ctx: xb_api.HotPluginContext, g: VoiceGroup) {
+    let gid_str = g.id.to_dashed_str()
+    ensure_list_item(mut ctx, KEY_GROUPS_LIST, gid_str)
+    ctx.kv.insert(g_key(gid_str, "name"), xb_api.own_str(g.name))
+    let pw = match g.password_hash {
+        .Some(h) => h,
+        .None => "",
+    }
+    ctx.kv.insert(g_key(gid_str, "pw"), xb_api.own_str(pw))
+    ctx.kv.insert(g_key(gid_str, "persistent"), xb_api.own_str(bool_to_str(g.persistent)))
+    ctx.kv.insert(g_key(gid_str, "hidden"), xb_api.own_str(bool_to_str(g.hidden)))
+    ctx.kv.insert(g_key(gid_str, "type"), xb_api.own_str(g.group_type.to_label()))
+}
+
+pub fn load_group(ctx: xb_api.HotPluginContext, gid: Uuid128) -> Option<VoiceGroup> {
+    let gid_str = gid.to_dashed_str()
+    let .Some(name) = ctx.kv.lookup(g_key(gid_str, "name")) else {
+        return .None
+    }
+    let pw_str = ctx.kv.lookup(g_key(gid_str, "pw")) ?? ""
+    let password_hash: Option<str> = if pw_str.is_empty() { .None } else { .Some(pw_str) }
+    let persistent = str_to_bool(ctx.kv.lookup(g_key(gid_str, "persistent")) ?? "0")
+    let hidden = str_to_bool(ctx.kv.lookup(g_key(gid_str, "hidden")) ?? "0")
+    let type_str = ctx.kv.lookup(g_key(gid_str, "type")) ?? "normal"
+    let group_type = VoiceGroupType.from_label(type_str) ?? .Normal
+    .Some(VoiceGroup { id: gid, name, password_hash, persistent, hidden, group_type })
+}
+
+pub fn remove_group(mut ctx: xb_api.HotPluginContext, gid: Uuid128) -> Option<VoiceGroup> {
+    let prev = load_group(ctx, gid)
+    let gid_str = gid.to_dashed_str()
+    remove_list_item(mut ctx, KEY_GROUPS_LIST, gid_str)
+    let _ = ctx.kv.remove(g_key(gid_str, "name"))
+    let _ = ctx.kv.remove(g_key(gid_str, "pw"))
+    let _ = ctx.kv.remove(g_key(gid_str, "persistent"))
+    let _ = ctx.kv.remove(g_key(gid_str, "hidden"))
+    let _ = ctx.kv.remove(g_key(gid_str, "type"))
+    prev
+}
+
+pub fn all_groups(ctx: xb_api.HotPluginContext) -> Vec<VoiceGroup> {
+    let out: Vec<VoiceGroup> = []
+    let .Some(ids) = ctx.lists.get_cloned(KEY_GROUPS_LIST) else {
+        return out
+    }
+    for gid_str in ids {
+        if Uuid128.parse(gid_str) is .Some(gid) {
+            if load_group(ctx, gid) is .Some(g) {
+                out.push(g)
+            }
+        }
+    }
+    out
+}
+
+pub fn all_groups_map(ctx: xb_api.HotPluginContext) -> Map<str, VoiceGroup> {
+    let map: Map<str, VoiceGroup> = Map.new()
+    let groups = all_groups(ctx)
+    for g in groups {
+        map.insert(g.id.to_dashed_str(), g.clone())
+    }
+    map
+}
+
+pub fn group_member_count(ctx: xb_api.HotPluginContext, gid: Uuid128) -> u64 {
+    let count: u64 = 0
+    let states = all_player_states(ctx)
+    for st in states {
+        if st.group_id is .Some(pg) && pg == gid {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn next_group_seq(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let cur = ctx.counters.lookup(KEY_GROUP_SEQ) ?? 0i64
+    let next = cur + 1i64
+    ctx.counters.insert(xb_api.own_str(KEY_GROUP_SEQ), next)
+    next.cast_unsigned()
+}
+
+pub fn sanitize_group_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(MAX_GROUP_NAME_LEN * 4)
+    let count: u64 = 0
+    for c in trimmed.chars() {
+        if count >= MAX_GROUP_NAME_LEN {
+            break
+        }
+        // Encode Unicode scalar directly to UTF-8.
+        if c <= 0x7Fu32 {
+            out.push_byte(c.to_u8())
+        } else if c <= 0x7FFu32 {
+            out.push_byte((0xC0u32 | (c >> 6)).to_u8())
+            out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+        } else if c <= 0xFFFFu32 {
+            out.push_byte((0xE0u32 | (c >> 12)).to_u8())
+            out.push_byte((0x80u32 | ((c >> 6) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+        } else {
+            out.push_byte((0xF0u32 | (c >> 18)).to_u8())
+            out.push_byte((0x80u32 | ((c >> 12) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | ((c >> 6) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+        }
+        count += 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn create_voice_group(
+    mut ctx: xb_api.HotPluginContext,
+    name: str,
+    password: Option<str>,
+    group_type: VoiceGroupType,
+    flags: VoiceGroupFlags,
+    creator_id: u64,
+) -> Option<VoiceGroup> {
+    let clean_name = sanitize_group_name(name)
+    if clean_name.is_empty() {
+        return .None
+    }
+    let seq = next_group_seq(mut ctx)
+    let id = derive_group_uuid(seq, clean_name, creator_id)
+    let password_hash: Option<str> = match password {
+        .Some(pw) => if pw.is_empty() { .None } else { .Some(hash_password(pw)) },
+        .None => .None,
+    }
+    let group = VoiceGroup {
+        id,
+        name: clean_name,
+        password_hash,
+        persistent: flags.persistent,
+        hidden: flags.hidden,
+        group_type,
+    }
+    save_group(mut ctx, group)
+    .Some(group)
+}
+
+pub fn verify_group_password(g: VoiceGroup, supplied: Option<str>) -> bool {
+    match g.password_hash {
+        .None => true,
+        .Some(expected) => {
+            match supplied {
+                .Some(pw) => hash_password(pw) == expected,
+                .None => false,
+            }
+        },
+    }
+}
+
+/// Removes all non-persistent groups that currently have zero members.
+/// Returns the IDs of removed groups so the caller can broadcast `voicechat:remove_group`.
+pub fn cleanup_empty_non_persistent_groups(mut ctx: xb_api.HotPluginContext) -> Vec<Uuid128> {
+    let removed: Vec<Uuid128> = []
+    let groups = all_groups(ctx)
+    for g in groups {
+        if !g.persistent && group_member_count(ctx, g.id) == 0 {
+            let _ = remove_group(mut ctx, g.id)
+            removed.push(g.id)
+        }
+    }
+    removed
+}
